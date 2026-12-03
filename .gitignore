@@ -1,0 +1,6 @@
+.DS_Store
+/build
+xcuserdata
+*.xcuserdata
+*.code-workspace
+.ez_cli.json

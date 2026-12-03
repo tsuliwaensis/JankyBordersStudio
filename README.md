@@ -1,0 +1,336 @@
+# JankyBorders Studio
+
+<img align="right" width="25%" src="images/00-Main.png" alt="Preview">
+
+JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](https://github.com/FelixKratz/JankyBorders). Alongside a UI, this build incorporates several upstream pull requests that remained unmerged at the time of creation:
+
+- [#191 fix: memory leak from unreleased CGContext on resize and orphaned borders](https://github.com/FelixKratz/JankyBorders/pull/191)
+- [#195 Fix undefined behavior and unsafe fallback paths in events and drawings](https://github.com/FelixKratz/JankyBorders/pull/195)
+- [#196 Add an active-only border mode](https://github.com/FelixKratz/JankyBorders/pull/196)
+- [#203 [Feature] Add combined glow-gradient border style](https://github.com/FelixKratz/JankyBorders/pull/203)
+- [#204 fix(border): debounce border redraws adaptively to prevent flicker without lag](https://github.com/FelixKratz/JankyBorders/pull/204)
+- [#205 Harden IPC/event input handling against memory-safety bugs](https://github.com/FelixKratz/JankyBorders/pull/205)
+- [#206 add a way to specify the colors of all borders](https://github.com/FelixKratz/JankyBorders/pull/206)
+- [#208 perf: use CAContext nine-slice borders instead of a redrawn backing store](https://github.com/FelixKratz/JankyBorders/pull/208)
+- [#210 fix mission control bug in macos 27](https://github.com/FelixKratz/JankyBorders/pull/210)
+- [#211 add fade_duration option to fade border colors on focus change](https://github.com/FelixKratz/JankyBorders/pull/211)
+- [#212 Fix order=above border flicker in Firefox](https://github.com/FelixKratz/JankyBorders/pull/212)
+
+---
+
+## Architecture Overview
+
+JankyBorders Studio splits responsibilities between a background C/Objective-C window border engine and a native SwiftUI/AppKit macOS app:
+
+```
+JankyBorders Studio.app/
+└── Contents/
+    ├── Info.plist
+    ├── Library/
+    │   └── LaunchAgents/
+    │       └── com.rhpt.JankyBordersStudio.daemon.plist
+    ├── MacOS/
+    │   ├── JankyBorders Studio
+    │   └── borders
+    └── Resources/
+        ├── AppIcon.icns
+        └── LICENSE
+```
+
+### Live Apply and startup configuration
+
+Studio debounces edits and sends them through the bundled `borders --update-only` client. The current engine reports its PID, Accessibility status, and update results through `com.rhpt.JankyBordersStudio.engine-status`. Older engines receive updates through the original `git.felix.borders` Mach service. Studio reports skipped or failed updates. The daemon compares settings and filter membership before deciding which borders to redraw or recreate.
+
+Studio saves a local draft. On first launch it can import literal options from an existing startup script. At login, the bundled agent runs `borders` without settings arguments. The engine looks for `~/.config/borders/bordersrc` first and falls back to `~/.bordersrc`.
+
+- **Studio-managed file.** Automatic sync, login setup, or **Save** can write the generated executable script. Studio recognizes its own header.
+- **Hand-written file.** Live Apply changes the running session while the original script still controls the next login. Automatic writes also preserve a fallback-only configuration by leaving the higher-priority path empty.
+- **Taking ownership.** Choose **Save** and then **Back Up and Save** to adopt an existing script. Studio creates a uniquely named sibling backup before writing the new primary file. Cancel keeps the existing startup behavior.
+- **Import and export.** Generated scripts and copied CLI commands quote each argument. The importer reads literal options, including quoted spaces, apostrophes, and multiline values, without executing the imported script.
+
+---
+
+## Background Helper Daemon & Launch on Login
+
+JankyBorders Studio uses Apple's `SMAppService` (`ServiceManagement`) to run the headless background daemon at login:
+
+### A. Borders Engine Daemon
+- **Bundled Agent Plist:** `JankyBorders Studio.app/Contents/Library/LaunchAgents/com.rhpt.JankyBordersStudio.daemon.plist`
+- **What It Runs:** `Contents/MacOS/borders` with the startup-file lookup described above
+- **Key Properties:**
+  - `AssociatedBundleIdentifiers = ["com.rhpt.JankyBordersStudio"]` paired with `SMAppService.agent(plistName:)` — Associates the daemon directly with **Janky Borders Studio** in macOS Login Items (`Background Task Management`), while `src/borders-Info.plist` embeds `CFBundleDisplayName` and `CFBundleName` as **Janky Borders**.
+  - `RunAtLoad = true` — Starts immediately upon user login into the macOS `Aqua` GUI session.
+  - `KeepAlive = { SuccessfulExit = false }` — Automatically restarts `borders` if it exits abnormally, while allowing **Stop Daemon** (`SIGTERM` → exit `0`) to keep it stopped without unregistering your Login Item.
+  - `ProcessType = Interactive` — Prevents macOS QoS throttling so 120Hz `fade_duration` transitions and SkyLight window focus events stay instantaneous.
+  - `JankyBorders Studio.app` does not need to stay open for borders to work.
+  - Studio can restart an outdated daemon running from its own bundle. When migrating a legacy login agent, it records the original plist and loaded state before switching jobs under their shared label. A registration failure triggers rollback. A pending approval keeps the recovery data and displays **Allow in Login Items…**. Service changes run in sequence.
+
+### External and Homebrew daemons
+
+Studio distinguishes the persistent engine from short-lived command clients. It uses the helper's status response, the process it launched, or evidence from launchd and WindowServer when inspecting older engines. It scans the returned PID count and rechecks the executable path and process start time before signaling a PID. If it cannot verify identity, it displays **Engine identity unverified**.
+
+Use **Switch to Bundled Engine** when Studio identifies an external installation. Older engines may ignore Studio-specific settings such as bundle filters and per-window pins.
+
+### Manual `launchctl` Commands
+
+```bash
+# Inspect daemon status
+launchctl print gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
+
+# Restart the background daemon immediately
+launchctl kickstart -k gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
+
+# Unload manually if needed
+launchctl bootout gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
+```
+
+---
+
+## JankyBorders Studio
+
+#### Colors & Glow
+
+<p align="center"><img src="images/01-Colors-And-Glow.png" alt="Colors and Glow"></p>
+
+| Setting | Option | Notes |
+| :--- | :--- | :--- |
+| Solid | `active_color=0xAARRGGBB` | Uniform color on all four window edges. |
+| 2-Side | `active_color=0xTOP,0xBOTTOM` | Colors top and bottom edges; left and right stay transparent. Includes **Match** and **Swap** helpers. |
+| 4-Side | `active_color=0xTOP,0xRIGHT,0xBOTTOM,0xLEFT` | Independent clockwise per-side colors meeting at 45° mitered corners. Setting any side to `0%` opacity leaves it undrawn. |
+| Gradient | `gradient(top_left=0x...,bottom_right=0x...)` or `gradient(top_right=0x...,bottom_left=0x...)` | Diagonal linear gradient with direction selector and **Swap** button. |
+| Outer Glow Toggle | `glow(<solid\|sides\|gradient>)` | Enables outer glow shadow on solid, 2-side, 4-side, or gradient borders. |
+| Enable Inactive Window Borders | `inactive_color=0x00000000` (off) / saved color (on) | Toggles outlines on unfocused windows on or off while preserving your configured inactive color style and enabling `renderer=layer` when off. |
+| Window Background Fill | `background_color=0xAARRGGBB` (`0x00000000` when off) | Translucent interior tint behind windows (visible when `order=below`; gradients disallowed per engine spec). |
+
+#### Style & Motion
+
+<p align="center"><img src="images/02-Style-And-Motion.png" alt="Style and Motion"></p>
+
+| Setting | Option | Notes |
+| :--- | :--- | :--- |
+| Corner Style Cards | `style=round` \| `uniform` \| `square` | `round` matches native macOS window radii; `uniform` uses fixed 9pt corners; `square` uses sharp 90° corners. |
+| Border Width Slider & Stepper | `width=<float>` | Adjustable from `0.5pt` to `64.0pt` with quick-width chips (`2pt`–`12pt`). |
+| Retina HiDPI Rendering | `hidpi=on\|off` | Enables 2x Retina backing scale for crisp curves and shadows. |
+| Window Z-Order | `order=below\|above` | `above` pins focused non-proxy borders to `sub_level + 1` to eliminate z-order flicker. |
+| Focus Transition Fade | `fade_duration=<float>` | Smoothstep 120Hz color and glow transition in milliseconds (`0ms` disables). |
+
+#### Engine & Focus
+
+<p align="center"><img src="images/03-Engine-And-Focus.png" alt="Engine and Focus"></p>
+
+| Setting | Option | Notes |
+| :--- | :--- | :--- |
+| Rendering Backend | `renderer=cg\|layer` | `cg` (default) uses CoreGraphics with a nine-slice corner cache, and each border is stacked directly with its own window. `layer` composites via backing-store-free CoreAnimation `CALayer`s, but macOS stacks those windows above all other windows, so it is only used while inactive borders are invisible (or with Active Window Only); otherwise borders fall back to CoreGraphics. The panel shows which renderer is actually in effect. |
+| Active Window Only | `active_only=on\|off` | Keeps a single border window alive and moves it with focus to minimize WindowServer memory. |
+| Accessibility Focus Resolution | `ax_focus=on\|off` | The badge reports the helper's effective focus mode or **Helper status unavailable**. When the helper lacks access, it continues tracking focus through WindowServer. **Grant Access…** requests authorization from the helper and opens System Settings. The panel provides version-specific guidance, including **System & App Protection Override** on macOS 27+. |
+
+Active Window Only works with WindowServer focus and requires no Full Disk Access. The engine automatically hides borders during supported Mission Control transitions, coalesces redraws during Space changes, and checks for orphaned borders every 60 seconds.
+
+#### App Filters
+
+<p align="center"><img src="images/04-App-Filters.png" alt="App Filters"></p>
+
+| Setting | Option | Notes |
+| :--- | :--- | :--- |
+| Blacklist - Excluded Apps | `blacklist=bundle:com.apple.finder` | Excludes matching windows, including those already open. |
+| Whitelist - Exclusive Apps | `whitelist=Safari,kitty` | A non-empty list limits borders to matching apps. Blacklisted matches remain excluded. |
+| App selection | **Running Apps…**, Finder drop, or click to browse | Both drop areas accept application bundles and open a native multi-selection picker. |
+
+Studio records a selected app as `bundle:<CFBundleIdentifier>` when available and falls back to its bundle filename. This distinguishes apps that share a launcher executable. The engine also matches full executable basenames and legacy process names. Commas separate entries, so Studio rejects filter names containing a comma.
+
+#### Window Overrides
+
+<p align="center"><img src="images/05-Window-Overrides.png" alt="Window Overrides"></p>
+
+| Setting| Option | Notes |
+| :--- | :--- | :--- |
+| Open Window Picker + Override Builder | `apply-to=<wid> ...` | Enumerates live on-screen windows via `CGWindowListCopyWindowInfo` (`App · Title (#WID)`) and applies custom per-window colors, glow, width, style, or order. |
+| Clear Override | `reset-override=<wid>` | Clears a per-window override live and restores global border settings for that window. |
+
+Enable only the fields you want to pin. For example, leave **Custom Active Border** off and enable **Custom Width** to keep one window wider while it follows global color changes. Pins survive renderer recreation and Active Window Only focus switches. Studio checks the owning process before replaying saved pins. Closing a window retires its pin, and clearing a pin restores the current global values.
+
+#### Presets & Config
+
+<p align="center"><img src="images/06-Presets-And-Config.png" alt="Presets and Config"></p>
+
+- Curated Built-in Presets: *Classic Silver*, *Aurora Gradient Glow*, *Warm Amber*, *Horizon 2-Side Split*, *Prism 4-Side Miter*, and *Emerald Active-Only*.
+- Custom Presets: Save, apply, and delete your own named configurations.
+- `~/.config/borders/bordersrc` Manager: Live syntax preview, auto-sync toggle, **Save (`⌘S`)**, **Reload from Disk**, **Copy CLI Command (`⇧⌘C`)**, and **drag-and-drop `bordersrc` import**.
+
+### Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `⌘1` – `⌘7` | Jump directly to sidebar sections (*Colors & Glow* through *Daemon & Login*) |
+| `⌘F` | Focus the live option search bar (filters across all panels by keyword or CLI flag) |
+| `⌘S` | Save current configuration to `~/.config/borders/bordersrc` |
+| `⌘R` | Apply configuration immediately to the running `borders` daemon |
+| `⌘T` | Trigger a simulated focus switch & fade transition in the Live Preview stage |
+| `⇧⌘C` | Copy the shell-quoted `borders ...` CLI command to the clipboard |
+
+---
+
+## CLI Options Reference
+
+All options below can be passed on startup, placed in `~/.config/borders/bordersrc` (or `~/.bordersrc`), or sent at runtime to an already-running `borders` instance (`borders <options...>`).
+
+### New
+
+| Option | Values | Default | Introduced By | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `active_only=<boolean>` | `on`, `off` | `off` | **PR-196** | Only draws and keeps a border window alive for the currently focused window (detaching and reusing the single border instance as focus changes), lowering backing-surface / WindowServer memory usage. When `on`, `inactive_color` has no visible effect. |
+| `renderer=<cg\|layer>` | `cg`, `layer` | `cg` | **PR-208** | Selects the rendering backend. `cg` (default) renders into a CoreGraphics window context, and each border is stacked directly with its own window. `layer` renders via CoreAnimation (`CAContext` / `CALayer` nine-slice templates + `CAGradientLayer`) on a backing-store-free type-5 SkyLight window. macOS stacks those windows above all regular windows, so `layer` is only used while inactive borders are invisible (fully transparent `inactive_color`, no visible `background_color` with `order=below`) or with `active_only=on`; otherwise borders fall back to `cg` automatically (also used if `layer` symbols are unavailable). |
+| `fade_duration=<float>` | Non-negative finite float (ms) | `0` | **PR-210**, **PR-211** | Duration in milliseconds of the smoothstep color and glow transition when focus moves between windows: the unfocused window fades toward `inactive_color` while the newly focused window fades toward `active_color`. `0` disables the transition. |
+
+### Expanded `<color>` & `glow(...)` Syntax (`active_color`, `inactive_color`, `background_color`)
+
+`<color>` values use `0xAARRGGBB` hex notation (`A` = alpha, `R` = red, `G` = green, `B` = blue) and support **per-side color lists**, **per-side glow**, and **gradient glow**:
+
+1. **Single Solid Color**
+   - `0xAARRGGBB` — applies one solid color to all four sides.
+   - Example: `active_color=0xffe1e3e4`
+
+2. **Per-Side Solid Colors (PR-206)**
+   - **2 colors (Top & Bottom only):** `0xAARRGGBB,0xAARRGGBB`
+     - Colors the **top** and **bottom** sides; **left** and **right** remain transparent and undrawn.
+     - Example: `active_color=0xffff0000,0xff0000ff` (red top, blue bottom)
+   - **4 colors (Top, Right, Bottom, Left — clockwise):** `0xTOP,0xRIGHT,0xBOTTOM,0xLEFT`
+     - Colors each side individually; any side with `0x00......` alpha is left undrawn. Adjacent sides of different colors meet cleanly at 45-degree mitered corners.
+     - Example: `active_color=0xffff0000,0xff00ff00,0xff0000ff,0xffffff00`
+
+3. **Solid & Per-Side Glow (Base + PR-203 + PR-206)**
+   - `glow(0xAARRGGBB)` — solid border with outer glow shadow.
+   - `glow(0xTOP,0xBOTTOM)` — 2-side top/bottom border with per-side glow.
+   - `glow(0xTOP,0xRIGHT,0xBOTTOM,0xLEFT)` — 4-side border with per-side glow.
+
+4. **Linear Gradients**
+   - `gradient(top_left=0xAARRGGBB,bottom_right=0xAARRGGBB)`
+   - `gradient(top_right=0xAARRGGBB,bottom_left=0xAARRGGBB)`
+
+5. **Glowing Gradients (PR-203 + PR-210)**
+   - `glow(gradient(top_left=0xAARRGGBB,bottom_right=0xAARRGGBB))`
+   - `glow(gradient(top_right=0xAARRGGBB,bottom_left=0xAARRGGBB))`
+   - Renders the linear gradient stroke over an outer glow whose color is the alpha-weighted blend of the two gradient endpoint colors.
+
+   > [!NOTE]
+   > `background_color` only accepts solid/glow colors and rejects `gradient(...)` arguments.
+
+### Summary
+
+| Option | Values | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `style=<style>` | `round` (`r`), `square` (`s`), `uniform` (`u`) | `round` | Border corner style (`round` matches macOS window corner radii; `uniform` uses fixed 9pt radius with corner fill; `square` draws sharp corners). |
+| `order=<order>` | `above` (`a`), `below` (`b`) | `below` | Orders border windows above or below target windows. With **PR-212**, focused `order=above` borders pin to `sub_level + 1` to eliminate z-order flicker. |
+| `width=<float>` | Float (points) | `4.0` | Border stroke width in points. |
+| `hidpi=<boolean>` | `on`, `off` | `off` | Enables 2x Retina scale factor for border rendering. |
+| `ax_focus=<boolean>` | `on`, `off` | Auto (`AXIsProcessTrusted`) | Uses the Accessibility API to resolve the frontmost window for window-manager compatibility. |
+| `blacklist=<app_list>` | Comma-separated app names | Empty (disabled) | Excludes matching bundle identifiers, bundle filenames, or executable and legacy process names from receiving borders (e.g. `blacklist="Safari,kitty"`). |
+| `whitelist=<app_list>` | Comma-separated app names | Empty (disabled) | Restricts borders to matching applications when non-empty. |
+| `apply-to=<wid>` | Window ID (`uint32_t`) | `0` (global) | Applies settings in the command as a per-window override to a specific window ID. |
+| `reset-override=<wid>` | Window ID (`uint32_t`) | — | Clears a per-window override on the specified window ID and restores global settings. |
+| `--start-only` | First argument | — | Starts the engine and fails if another instance owns the service. |
+| `--update-only` | First argument | — | Sends settings to an existing engine and fails if none is available. |
+| `--version`, `-v` | Flag | — | Prints version (`borders-v1.9.0`) and exits. |
+| `--help`, `-h` | Flag | — | Prints man-page help hint and exits. |
+
+### Example Configuration (`~/.config/borders/bordersrc`)
+
+```bash
+#!/bin/bash
+
+options=(
+  style=round
+  width=5.0
+  hidpi=on
+  renderer=cg
+  active_only=off
+  fade_duration=180
+  order=above
+  'active_color=glow(gradient(top_left=0xffcba6f7,bottom_right=0xff89b4fa))'
+  'inactive_color=0xff45475a,0xff313244'
+  blacklist="System Settings,Finder"
+)
+
+borders "${options[@]}"
+```
+
+---
+
+## Summary of Merged Pull Requests & Technical Reconciliations
+
+This repository merges 11 upstream pull requests onto `JankyBorders` (base commit `a7297ca7d1933f3a30b12e8f10750e8d84eeee1e`) in `src/`:
+
+| PR | Branch / Topic | Source Commit | Base Version | Key Changes Merged |
+| :--- | :--- | :--- | :--- | :--- |
+| [**PR-191**](https://github.com/FelixKratz/JankyBorders/pull/191) | `fix-memory-leak-border-lifecycle` | `b13a458` | `v1.8.4` | Added `is_destroyed` lifecycle tracking, `pthread_mutexattr_destroy` & `pthread_mutex_destroy`, `CGContext` recreation on window shape resize in CG mode, `window_is_valid` (`src/misc/window.h`), `windows_cleanup_orphaned_borders` (`src/windows.c`), and a 60s periodic cleanup timer in `src/main.c`. |
+| [**PR-195**](https://github.com/FelixKratz/JankyBorders/pull/195) | Event & CF/CG safety fixes | `c2e3b3b` | `v1.8.4` | Replaced unaligned struct pointer dereferences in `src/events.c` with length-checked `memcpy`, replaced the zero-length-unsafe VLA in `cfarray_of_cfnumbers` (`src/misc/helpers.h`) with `count <= 0` handling + `calloc`, and added NULL checks to `drawing_create_gradient` (`src/misc/drawing.h`) with solid-color fallback in `src/border.c`. |
+| [**PR-196**](https://github.com/FelixKratz/JankyBorders/pull/196) | `feat-active-only-mode` | `525426a` | `v1.8.4` | Added `active_only=<on\|off>` option, single-border detachment/reuse (`windows_detach_first_border`, `windows_remove_all_except`) in `src/windows.c`, and active-only space-switch fast path in `src/events.c`. |
+| [**PR-203**](https://github.com/FelixKratz/JankyBorders/pull/203) | `feature-glow-gradient` | `9c0f75f` | `v1.9.0` | Refactored `struct color_style` so `glow` is an orthogonal `bool` rather than a separate `stype` enum, added `glow(gradient(...))` parsing with strict `%n` full-token checks, rejected gradients on `background_color`, added alpha-weighted endpoint blending (`colors_mix`) and shadow punch-out (`kCGBlendModeDestinationOut`), and added `tests/color_style_test.c`. |
+| [**PR-204**](https://github.com/FelixKratz/JankyBorders/pull/204) | `fix-border-flicker-debounce` | `84eedcd` | `v1.9.0` | Replaced the dead pthread async stub in `border_update` with a generation-counted adaptive `dispatch_after` debounce (`5ms` normal, `80ms` during a `500ms` space-change window started by `border_space_change_begin()` in `space_handler`). |
+| [**PR-205**](https://github.com/FelixKratz/JankyBorders/pull/205) | `fix-ipc-message-memory-safety` | `49f02f5` | `v1.9.0` | Moved `g_blacklist` / `g_whitelist` out of shallow-copied `struct settings` into globals to fix use-after-free on `parse_list()`, replaced stack VLA in `parse_list()` with `malloc`, added NUL-termination and end-pointer bounds checks in `message_handler` (`src/main.c`), clamped `yabai_message` window counts to `512` (`src/misc/yabai.h`), and capped `windows_update_notifications` at `1024`. |
+| [**PR-206**](https://github.com/FelixKratz/JankyBorders/pull/206) | `border-galore` | `98ba3a8` | `v1.9.0` | Added per-side colors (`uint32_t colors[BORDER_SIDE_COUNT]`) supporting 1, 2 (top/bottom), or 4 (top/right/bottom/left) comma-separated hex colors and `glow(<color_list>)`, plus 45-degree mitered trapezoid clipping (`drawing_clip_to_side`, `drawing_paint_path`) in `src/misc/drawing.h`. |
+| [**PR-208**](https://github.com/FelixKratz/JankyBorders/pull/208) | `perf-lean-borders` | `35c5622` | `v1.9.0` | Added the backing-store-free CoreAnimation renderer (`src/layer.h`, `src/layer.m`, `renderer=<layer\|cg>`, `-framework QuartzCore`), a CoreGraphics nine-slice corner/band cache (`struct nine_slice_cache`) and ring-only `border_clear` for `renderer=cg`, `window_level`/`window_sub_level`/tag caching (`border_invalidate_props`, `windows_window_refresh`), and main-queue event coalescing (`schedule_coalesced`) in `src/events.c`. |
+| [**PR-210**](https://github.com/FelixKratz/JankyBorders/pull/210) | Mission Control + `fade` + `glow(gradient)` | `fe8e98a` | `v1.9.0` | Added macOS 27+ Mission Control detection (`src/misc/mission_control.h`, tracking level-19 `WindowManager` display-sized backdrops to hide/restore borders via `g_mission_control_active` and `windows_hide_all`), combined `PR-203` + `PR-211` (`colors_lerp`), and added `CLAUDE.md`. |
+| [**PR-211**](https://github.com/FelixKratz/JankyBorders/pull/211) | `feat-focus-transition` | `a9e3807` | `v1.9.0` | Added `fade_duration=<float>`, 120Hz `dispatch_source_t` focus fade timer (`border_set_focused`, `border_fade_step`, `border_fade_stop`), smoothstep easing, premultiplied-alpha color interpolation, and fractional `float glow` shadow alpha. |
+| [**PR-212**](https://github.com/FelixKratz/JankyBorders/pull/212) | `fix-order-above-flicker` | `72a1186` | `v1.9.0` | Pinned focused, non-proxy borders when `order=above` to `sub_level + 1` in `SLSTransactionSetWindowSubLevel` (`src/border.c`) to prevent focused borders from flickering behind their target window. |
+
+### Technical Reconciliations & Conflict Resolutions
+
+1. **Preserving `v1.9.0` Base Changes Across `v1.8.4`-Based PRs (`PR-191`, `PR-195`, `PR-196`):**
+   - `PR-191`, `PR-195`, and `PR-196` were branched from `v1.8.4`, prior to `v1.9.0`. The exact `v1.8.4` ancestor was reconstructed across those PRs so only forward commits applied onto `v1.9.0`—keeping `SLSWindowFreezeWithOptions`/`SLSWindowThaw`, GCD-based `yabai.h` dispatch, and `v1.9.0` window handling intact.
+2. **Four-Way Unification of `color_style` & Rendering (`PR-203` + `PR-206` + `PR-208` + `PR-210`/`PR-211`):**
+   - **Struct layout (`src/border.h`):** Unified `enum { COLOR_STYLE_GRADIENT, COLOR_STYLE_SOLID } stype; bool glow;` with `uint32_t colors[BORDER_SIDE_COUNT]` aliasing `uint32_t color` at offset 0.
+   - **Strict parser validation (`src/parse.c`):** Updated `parse_color_list` to require `token[1] == '\0'` after a closing `')'` for `glow(...)` and write `*style` only after full validation.
+   - **Focus fading with per-side colors & gradient glow (`src/border.c`, `src/misc/drawing.h`):** Extended `color_style_mix` to interpolate all 4 sides via premultiplied `colors_lerp`, mapped solid-to-gradient transitions cleanly, and parameterized `drawing_paint_path` / `drawing_draw_gradient_glow` with fractional `float glow`.
+   - **CoreAnimation `layer` renderer (`src/layer.h`, `src/layer.m`):** Updated `layer.m` to support `bool glow`, `float glow_strength`, per-side `colors[4]`, `glow(gradient(...))`, and `border_fade_step` routing through `border_layer_draw` when `border->use_layer` is active.
+   - **CoreGraphics nine-slice fast path (`src/border.c`):** Disabled nine-slice caching in `border_nine_slice_style` when glow is enabled, colors differ across sides (`!colors_are_uniform`), or `fade_timer` is active, delegating to `border_draw_slow`.
+3. **Lifecycle & Async Concurrency Safety (`PR-191` + `PR-204` + `yabai.h`):**
+   - Combined `volatile bool is_destroyed` and `pthread_mutex_destroy` with atomic reference counting (`border_retain` / `border_release`) across `border_update`, `border_move`, `border_destroy`, and `yabai_proxy_begin`/`end`, resolving `border_get_settings(border)` inside main-queue callbacks.
+4. **`active_only` Border Reuse Across Renderers, Spaces & Fade Timers (`PR-196` + `PR-208` + `PR-210`/`PR-211`):**
+   - Cleared fade timers, tag state, and cached props when detaching/reusing a border (`windows_detach_first_border`), moved reused borders across Spaces via `border->applied_sid`, and skipped unfocused redraws in `windows_window_focus` under `active_only=on`.
+5. **Event Coalescing, Mission Control & Sub-Level Caching (`PR-195` + `PR-196` + `PR-204` + `PR-208` + `PR-210` + `PR-212`):**
+   - Combined main-queue `schedule_coalesced` (`g_focus_job` and `g_space_job`), GCD `DELAY_ASYNC_EXEC_ON_MAIN_THREAD` (`helpers.h`) for `mission_control_exit()`, adaptive space-change debouncing, and cached `sub_level` pinning on `order=above`.
+6. **Filter Table Globals & Standalone Unit Tests (`PR-205` + `PR-203`/`PR-210`):**
+   - Placed `g_blacklist_enabled`, `g_blacklist`, `g_whitelist_enabled`, and `g_whitelist` in `src/parse.c` (`extern` in `src/border.h`) so both `borders` and `ColorStyleTests` link cleanly.
+
+---
+
+## Build and test
+
+The Studio app targets macOS 26.6 or later. The standalone daemon targets macOS 14 or later. Build and test the shared Studio scheme from the project root.
+
+```sh
+xcodebuild -project JankyBordersStudio.xcodeproj -scheme 'JankyBorders Studio' -configuration Release build
+xcodebuild -project JankyBordersStudio.xcodeproj -scheme 'JankyBorders Studio' -destination 'platform=macOS' test
+```
+
+XCTest runs the C parser suite alongside Swift tests for configuration ownership, Bash argument round-tripping, daemon discovery, bundle filters, and login-agent recovery. Migration coverage includes a temporary launchd job and simulated registration and approval outcomes.
+
+## Source Code Map
+
+| File | Purpose |
+| :--- | :--- |
+| `JankyBordersStudio.xcodeproj` | Xcode project defining `JankyBorders Studio`, `borders`, `ColorStyleTests`, and `JankyBordersStudioTests`. |
+| `ui/Models.swift` | `ARGBColor`, `ColorStyleConfig`, `BordersConfiguration`, `WindowOverrideConfig`, `BorderPreset`, CLI flag generator, and shell-aware `bordersrc` parser/writer. |
+| `ui/DaemonManager.swift` | `BordersAppStore` view model, `proc_pidpath` running-process & Homebrew conflict detector, live Mach IPC dispatcher, bundled `SMAppService` agent & legacy migration manager, Accessibility trust helper, and `CGWindowList` inspector. |
+| `ui/SystemColorPickerWell.swift` | `NativeSystemColorWell` (`NSColorWell` wrapper), `SystemColorPanelCoordinator` (`NSColorPanel` alpha bridge), `ARGBColorRowEditor`, and `ColorStyleCardEditor`. |
+| `ui/LiveBorderPreviewView.swift` | Interactive dual-window macOS desktop stage with Canvas rendering for per-side 45° miters, diagonal gradients, outer glow, and 60fps smoothstep focus fades. |
+| `ui/OptionPanels.swift` | All seven configuration panels (*Colors & Glow*, *Style & Motion*, *Engine & Focus*, *App Filters*, *Window Overrides*, *Presets & Config*, *Daemon & Login*). |
+| `ui/JankyBordersApp.swift` | `@main` SwiftUI app entry, `NavigationSplitView` shell, live search filter, keyboard shortcuts, `HelpWindowController`, `AboutStudioView`, `LicenseWindowView`, and AppKit lifecycle delegate. |
+| `ui/Assets.xcassets` | macOS `AppIcon.appiconset` (16px – 1024px) compiled by Xcode `actool`. |
+| `ui/generate_icon.swift` | CoreGraphics utility script used to render the vector app icon artwork. |
+| `ui/com.rhpt.JankyBordersStudio.daemon.plist` | Bundled `SMAppService` agent plist copied to `Contents/Library/LaunchAgents/` for the background `borders` daemon. |
+| `src/borders-Info.plist` | Embedded `__TEXT,__info_plist` metadata for `borders` (`Janky Borders`, `com.rhpt.JankyBordersStudio.daemon`). |
+| `src/*` | Merged C99/ObjC `borders` daemon (`v1.9.0` + PRs `#191`–`#212` + macOS 27 modal, lifecycle, and safety fixes). |
+| `tests/color_style_test.c` | C unit tests (`ColorStyleTests` target) for color/glow/gradient/per-side parsing, interpolation, layer fallback, modal window filtering, focus lookup, and `apply-to` / `reset-override`. |
+| `tests/JankyBordersTests.swift` | XCTest bundle (`JankyBordersStudioTests` target) verifying Swift models, `bordersrc` round-trip serialization, daemon/process helpers, Help windows, bundled license, and executing `ColorStyleTests`. |
+| `ui/BordersrcFile.swift` | Startup-file discovery, generated-file recognition, backup, and explicit adoption. |
+| `ui/LoginAgentMigration.swift` | Recovery journal, launch-service migration, rollback, and command results. |
+| `PROJECT_REVIEW.md` | Design rationale and acceptance criteria for the daemon and configuration changes. |
+| `AGENT.md` | Build commands and engine architecture notes. |
+| `LICENSE` | GNU General Public License v3.0. |
+
+## License, Modification & Source Notice
+Based on [JankyBorders](https://github.com/FelixKratz/JankyBorders) by Felix Kratz and upstream pull request contributors. Modified and extended by RHPT (November 2026) as **JankyBorders Studio**. Licensed under the GNU General Public
+License v3.0 ([LICENSE](LICENSE)). This program comes with **ABSOLUTELY NO WARRANTY**; you may redistribute and/or modify it under the terms of the GPL v3.0. Corresponding source code is available at
+[https://github.com/tsuliwaensis/JankyBordersStudio](https://github.com/tsuliwaensis/JankyBordersStudio).
