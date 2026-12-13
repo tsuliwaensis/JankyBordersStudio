@@ -18,9 +18,9 @@ typedef TABLE_COMPARE_FUNC(table_compare_func);
 
 struct bucket
 {
-  void* key;
   void* value;
   struct bucket* next;
+  unsigned char key[];
 };
 struct table
 {

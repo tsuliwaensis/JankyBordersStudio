@@ -148,3 +148,23 @@ struct LoginAgentMigration {
         if record != nil { try fm.removeItem(at: recovery) }
     }
 }
+
+struct BundledAgentMigration {
+    // The old registration stays in place until the replacement is enabled.
+    static func migrate(oldStatus: () -> SMAppService.Status,
+                        newStatus: () -> SMAppService.Status,
+                        register: () throws -> Void,
+                        unregisterOld: () async throws -> Void) async throws -> Bool {
+        guard oldStatus() == .enabled || oldStatus() == .requiresApproval else { return false }
+        if newStatus() != .enabled && newStatus() != .requiresApproval { try register() }
+        switch newStatus() {
+        case .enabled:
+            try await unregisterOld()
+            return true
+        case .requiresApproval:
+            return false
+        default:
+            throw StudioError("macOS did not register the replacement login item.")
+        }
+    }
+}

@@ -11,12 +11,15 @@
 #include "helpers.h"
 #include "space.h"
 
-#define WINDOW_TAG_DOCUMENT      (1ULL << 0)
-#define WINDOW_TAG_FLOATING      (1ULL << 1)
-#define WINDOW_TAG_ATTACHED      (1ULL << 7)
-#define WINDOW_TAG_STICKY        (1ULL << 11)
-#define WINDOW_TAG_IGNORES_CYCLE (1ULL << 18)
-#define WINDOW_TAG_MODAL         (1ULL << 31)
+#define WINDOW_TAG_DOCUMENT            (1ULL << 0)
+#define WINDOW_TAG_FLOATING            (1ULL << 1)
+#define WINDOW_TAG_ATTACHED            (1ULL << 7)
+#define WINDOW_TAG_IGNORES_EVENTS      (1ULL << 9)
+#define WINDOW_TAG_STICKY              (1ULL << 11)
+#define WINDOW_TAG_KIT_VISIBLE         (1ULL << 13)
+#define WINDOW_TAG_PREVENTS_ACTIVATION (1ULL << 16)
+#define WINDOW_TAG_IGNORES_CYCLE       (1ULL << 18)
+#define WINDOW_TAG_MODAL               (1ULL << 31)
 
 static inline int window_owner_connection(uint32_t wid) {
   int cid = SLSMainConnectionID();
@@ -29,20 +32,43 @@ static inline bool window_is_valid(uint32_t wid) {
   return window_owner_connection(wid) != 0;
 }
 
+static inline bool window_is_passive_overlay(int level, uint64_t tags) {
+  return (tags & WINDOW_TAG_IGNORES_EVENTS)
+      && ((tags & (WINDOW_TAG_PREVENTS_ACTIVATION | WINDOW_TAG_IGNORES_CYCLE))
+          || level >= CGWindowLevelForKey(kCGOverlayWindowLevelKey));
+}
+
 static inline bool window_attributes_suitable(uint32_t parent_wid,
                                               int level,
                                               uint64_t attributes,
                                               uint64_t tags,
                                               bool shown) {
-  if (parent_wid != 0 || (tags & WINDOW_TAG_ATTACHED)) return false;
-
+  if (window_is_passive_overlay(level, tags)) return false;
   bool has_visible_attr = (attributes & 0x2) || (tags & 0x400000000000000ULL);
+  if (parent_wid != 0 || (tags & WINDOW_TAG_ATTACHED)) {
+    // AppKit sheets and text-input indicators can both be floating children
+    // at the same level. The Caps Lock accessory carries bit 30, which is
+    // absent on beginSheet: windows on normal and floating parents.
+    const uint64_t sheet_tags = WINDOW_TAG_ATTACHED | WINDOW_TAG_FLOATING
+                              | WINDOW_TAG_KIT_VISIBLE | WINDOW_TAG_IGNORES_CYCLE;
+    const uint64_t excluded = WINDOW_TAG_DOCUMENT | WINDOW_TAG_IGNORES_EVENTS
+                            | WINDOW_TAG_PREVENTS_ACTIVATION | (1ULL << 30);
+    return parent_wid && (tags & sheet_tags) == sheet_tags && !(tags & excluded)
+        && (has_visible_attr || ((tags & WINDOW_TAG_MODAL) && shown));
+  }
+
   if ((tags & WINDOW_TAG_MODAL) && (has_visible_attr || shown)) {
     return true;
   }
   if (!has_visible_attr) return false;
 
   if (tags & WINDOW_TAG_DOCUMENT) {
+    // A closing NSPopover loses its parent and attached tag before AppKit
+    // orders it out. It retains bit 10 along with the Kit-visible and
+    // ignore-cycle tags, even at normal document level.
+    const uint64_t popover_tags = (1ULL << 10) | WINDOW_TAG_KIT_VISIBLE
+                                | WINDOW_TAG_IGNORES_CYCLE;
+    if ((tags & popover_tags) == popover_tags) return false;
     return !(tags & WINDOW_TAG_IGNORES_CYCLE) || level == 0;
   }
   return false;
@@ -56,7 +82,8 @@ static inline bool window_blocks_focus(uint32_t parent_wid,
       && level == 0
       && (attributes & 0x2)
       && !(tags & WINDOW_TAG_ATTACHED)
-      && !(tags & WINDOW_TAG_IGNORES_CYCLE);
+      && !(tags & WINDOW_TAG_IGNORES_CYCLE)
+      && !window_is_passive_overlay(level, tags);
 }
 
 static inline bool window_suitable(CFTypeRef iterator) {
@@ -74,26 +101,46 @@ static inline bool window_suitable(CFTypeRef iterator) {
   return window_attributes_suitable(parent_wid, level, attributes, tags, shown);
 }
 
-static inline uint64_t window_tags(int cid, uint32_t wid) {
-  uint64_t tags = 0;
-  CFArrayRef window_ref = cfarray_of_cfnumbers(&wid,
-                                               sizeof(uint32_t),
-                                               1,
-                                               kCFNumberSInt32Type);
-  if (!window_ref) return 0;
-  CFTypeRef query = SLSWindowQueryWindows(cid, window_ref, 0x0);
+static inline bool window_has_visible_sheet(int cid, uint32_t wid) {
+  CFArrayRef group = SLSCopyAssociatedWindows(cid, wid);
+  if (!group) return false;
+  // The ordering group includes the target itself.
+  CFTypeRef query = CFArrayGetCount(group) > 1 ? SLSWindowQueryWindows(cid, group, 0) : NULL;
+  CFRelease(group);
+  if (!query) return false;
+  CFTypeRef it = SLSWindowQueryResultCopyWindows(query);
+  bool shown = false;
+  while (it && !shown && SLSWindowIteratorAdvance(it)) {
+    if (SLSWindowIteratorGetParentID(it) == wid && window_suitable(it)) {
+      SLSWindowIsOrderedIn(cid, SLSWindowIteratorGetWindowID(it), &shown);
+    }
+  }
+  if (it) CFRelease(it);
+  CFRelease(query);
+  return shown;
+}
+
+struct window_props {
+  uint64_t tags;
+  int level;
+};
+
+static inline struct window_props window_query_props(int cid, uint32_t wid) {
+  struct window_props props = {0};
+  CFArrayRef windows = cfarray_of_cfnumbers(&wid, sizeof(wid), 1, kCFNumberSInt32Type);
+  if (!windows) return props;
+  CFTypeRef query = SLSWindowQueryWindows(cid, windows, 0);
   if (query) {
     CFTypeRef iterator = SLSWindowQueryResultCopyWindows(query);
-    if (iterator
-        && SLSWindowIteratorGetCount(iterator) > 0
-        && SLSWindowIteratorAdvance(iterator)     ) {
-      tags = SLSWindowIteratorGetTags(iterator);
+    if (iterator && SLSWindowIteratorAdvance(iterator)) {
+      props.tags = SLSWindowIteratorGetTags(iterator);
+      props.level = SLSWindowIteratorGetLevel(iterator);
     }
     if (iterator) CFRelease(iterator);
     CFRelease(query);
   }
-  CFRelease(window_ref);
-  return tags;
+  CFRelease(windows);
+  return props;
 }
 
 static inline bool window_is_ignored(uint32_t wid,
@@ -280,37 +327,14 @@ static inline int32_t window_sub_level(int cid, uint32_t wid) {
   return msg.response.sub_level;
 }
 
-static inline int window_level(int cid, uint32_t wid) {
-  CFArrayRef target_ref = cfarray_of_cfnumbers(&wid,
-                                               sizeof(uint32_t),
-                                               1,
-                                               kCFNumberSInt32Type );
-  if (!target_ref) return 0;
-
-  CFTypeRef query = SLSWindowQueryWindows(cid, target_ref, 0x0);
-  int level = 0;
-  if (query) {
-    CFTypeRef iterator = SLSWindowQueryResultCopyWindows(query);
-    if (iterator && SLSWindowIteratorAdvance(iterator)) {
-      level = SLSWindowIteratorGetLevel(iterator);
-    }
-    if (iterator) CFRelease(iterator);
-    CFRelease(query);
-  }
-  CFRelease(target_ref);
-
-  return level;
-}
-
-static inline void window_send_to_space(int cid, uint32_t wid, uint64_t sid) {
-  CFArrayRef window_list = cfarray_of_cfnumbers(&wid,
-                                                sizeof(uint32_t),
-                                                1,
-                                                kCFNumberSInt32Type);
-  if (!window_list) return;
-
-  SLSMoveWindowsToManagedSpace(cid, window_list, sid);
-  CFRelease(window_list);
+static inline bool windows_send_to_space(int cid, const uint32_t* wids, int count, uint64_t sid) {
+  if (!sid || count <= 0) return false;
+  CFArrayRef windows = cfarray_of_cfnumbers(wids, sizeof(*wids), count, kCFNumberSInt32Type);
+  if (!windows) return false;
+  // Track submission. SkyLight can return a nonzero value for a completed move.
+  SLSMoveWindowsToManagedSpace(cid, windows, sid);
+  CFRelease(windows);
+  return true;
 }
 
 static inline void window_disable_shadow(uint32_t wid) {

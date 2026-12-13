@@ -53,7 +53,7 @@ static inline bool mission_control_covers_display(CGRect bounds) {
 }
 
 static inline bool mission_control_is_backdrop(int cid, uint32_t wid) {
-  if (window_level(cid, wid) != MISSION_CONTROL_BACKDROP_LEVEL) return false;
+  if (window_query_props(cid, wid).level != MISSION_CONTROL_BACKDROP_LEVEL) return false;
 
   int wid_cid = 0;
   pid_t pid = 0;

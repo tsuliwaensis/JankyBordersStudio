@@ -95,8 +95,17 @@ void windows_forget_pin(uint32_t wid) {
 
 void windows_resolve_pin(struct border* border) {
   struct pinned_settings* pin = table_find(&g_window_pins, &border->target_wid);
-  border->setting_override.enabled = pin && pin->owner_connection == window_owner_connection(border->target_wid);
-  if (border->setting_override.enabled) border->setting_override = resolve_pin(&g_settings, pin);
+  if (!pin || pin->owner_connection != window_owner_connection(border->target_wid)) {
+    free(border->setting_override);
+    border->setting_override = NULL;
+    return;
+  }
+
+  if (!border->setting_override) {
+    border->setting_override = malloc(sizeof(*border->setting_override));
+    if (!border->setting_override) error("Could not allocate per-window settings.\n");
+  }
+  *border->setting_override = resolve_pin(&g_settings, pin);
 }
 
 static bool matches_app(struct table* list, char* bundle, char* stem, char* identifier, char* executable, char* legacy) {
@@ -214,7 +223,6 @@ static struct border* windows_detach_first_border(struct table* windows) {
     if (bucket) {
       struct border* border = bucket->value;
       windows->buckets[i] = bucket->next;
-      free(bucket->key);
       free(bucket);
       --windows->count;
       return border;
@@ -235,7 +243,6 @@ static void windows_remove_all_except(struct table* windows, uint32_t wid) {
 
       if (border && border->target_wid != wid) {
         *bucket = current->next;
-        free(current->key);
         free(current);
         --windows->count;
         border_destroy(border);
@@ -447,7 +454,7 @@ static bool windows_window_focus(struct table* windows, uint32_t wid) {
           if (!border->focused) {
             border_invalidate_props(border);
             border_set_focused(border, true);
-          } else if (!border->wid || border->too_small || border->is_hidden) {
+          } else if (!border->num_pieces || border->too_small || border->is_hidden) {
             border_invalidate_props(border);
             border_update(border, true);
           }

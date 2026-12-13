@@ -26,7 +26,6 @@ void border_update_internal(struct border* border, struct settings* settings);
 
 struct track_transform_payload {
   int cid;
-  uint32_t border_wid;
   uint32_t proxy_wid;
   uint32_t target_wid;
   CGAffineTransform initial_transform;
@@ -35,7 +34,8 @@ struct track_transform_payload {
 struct yabai_proxy_payload {
   union { struct border* proxy; struct border* border; };
   struct settings settings;
-  uint32_t border_wid;
+  int num_border_wids;
+  uint32_t border_wids[BORDER_MAX_PIECES];
   uint32_t real_wid;
   uint32_t external_proxy_wid;
 };
@@ -58,7 +58,6 @@ static CVReturn track_transform(CVDisplayLinkRef display_link, const CVTimeStamp
   CFTypeRef transaction = SLSTransactionCreate(payload->cid);
   if (transaction) {
     SLSTransactionSetWindowTransform(transaction, payload->proxy_wid, 0, 0, border_transform);
-    SLSTransactionSetWindowTransform(transaction, payload->border_wid, 0, 0, border_transform);
     SLSTransactionCommit(transaction, 0);
     CFRelease(transaction);
   }
@@ -82,8 +81,7 @@ static void* yabai_proxy_begin_proc(void* context) {
   CGRect proxy_frame;
   SLSGetWindowBounds(proxy->cid, info->external_proxy_wid, &proxy_frame);
 
-  payload->proxy_wid = proxy->wid;
-  payload->border_wid = info->border_wid;
+  payload->proxy_wid = proxy->wids[0];
   payload->target_wid = info->external_proxy_wid;
   payload->cid = proxy->cid;
 
@@ -111,12 +109,13 @@ static void* yabai_proxy_begin_proc(void* context) {
                           : SLSTransactionCreate(proxy->cid);
   if (transaction) {
     SLSTransactionOrderWindow(transaction,
-                              proxy->wid,
+                              proxy->wids[0],
                               info->settings.border_order,
                               info->external_proxy_wid    );
 
-    SLSTransactionSetWindowAlpha(transaction, info->border_wid, 0.f);
-    SLSTransactionSetWindowAlpha(transaction, proxy->wid, 1.f);
+    for (int i = 0; i < info->num_border_wids; ++i)
+      SLSTransactionSetWindowAlpha(transaction, info->border_wids[i], 0.f);
+    SLSTransactionSetWindowAlpha(transaction, proxy->wids[0], 1.f);
     SLSTransactionCommit(transaction, 0);
     CFRelease(transaction);
   }
@@ -132,10 +131,15 @@ static void* yabai_proxy_end_proc(void* context) {
   struct border* border = info->border;
   pthread_mutex_lock(&border->mutex);
   if (!border->is_destroyed) {
-    border->event_buffer.disable_coalescing = true;
     border->external_proxy_wid = 0;
     border_update_internal(border, &info->settings);
-    border->event_buffer.disable_coalescing = false;
+    CFTypeRef transaction = SLSTransactionCreate(border->cid);
+    if (transaction) {
+      for (int i = 0; i < border->num_pieces; ++i)
+        SLSTransactionSetWindowAlpha(transaction, border->wids[i], 1.f);
+      SLSTransactionCommit(transaction, 0);
+      CFRelease(transaction);
+    }
   }
   pthread_mutex_unlock(&border->mutex);
   border_release(border);
@@ -172,7 +176,8 @@ static inline void yabai_proxy_begin(struct table* windows, uint32_t wid, uint32
     struct yabai_proxy_payload* payload
                             = malloc(sizeof(struct yabai_proxy_payload));
     payload->proxy = border->proxy;
-    payload->border_wid = border->wid;
+    payload->num_border_wids = border->num_pieces;
+    memcpy(payload->border_wids, border->wids, sizeof(border->wids));
     payload->external_proxy_wid = border->external_proxy_wid;
     payload->real_wid = real_wid;
     payload->settings = *border_get_settings(border);
@@ -195,8 +200,7 @@ static inline void yabai_proxy_end(struct table* windows, uint32_t wid, uint32_t
 
     CFTypeRef transaction = SLSTransactionCreate(border->cid);
     if (transaction) {
-      SLSTransactionSetWindowAlpha(transaction, proxy->wid, 0.f);
-      SLSTransactionSetWindowAlpha(transaction, border->wid, 1.f);
+      SLSTransactionSetWindowAlpha(transaction, proxy->wids[0], 0.f);
       SLSTransactionCommit(transaction, 0);
       CFRelease(transaction);
     }
@@ -208,7 +212,6 @@ static inline void yabai_proxy_end(struct table* windows, uint32_t wid, uint32_t
                                   = malloc(sizeof(struct yabai_proxy_payload));
 
     payload->border = border;
-    payload->border_wid = border->wid;
     payload->settings = *border_get_settings(border);
 
     border_retain(border);
@@ -254,39 +257,6 @@ static void yabai_message(CFMachPortRef port, void* data, CFIndex size, void* co
 }
 
 static inline void yabai_register_mach_port(struct table* windows) {
-  ipc_space_t task = mach_task_self();
-  mach_port_t port;
-  if (mach_port_allocate(task,
-                         MACH_PORT_RIGHT_RECEIVE,
-                         &port                   ) != KERN_SUCCESS) {
-    return;
-  }
-
-  struct mach_port_limits limits = { 1 };
-  if (mach_port_set_attributes(task,
-                               port,
-                               MACH_PORT_LIMITS_INFO,
-                               (mach_port_info_t)&limits,
-                               MACH_PORT_LIMITS_INFO_COUNT) != KERN_SUCCESS) {
-    return;
-  }
-
-  if (!mach_register_port(port, "git.felix.jbevent")) return;
-
-  CFMachPortContext context = {0, (void*)windows};
-
-  CFMachPortRef cf_mach_port = CFMachPortCreateWithPort(NULL,
-                                                        port,
-                                                        yabai_message,
-                                                        &context,
-                                                        false         );
-
-  CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL,
-                                                            cf_mach_port,
-                                                            0            );
-
-  CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);
-  CFRelease(source);
-  CFRelease(cf_mach_port);
+  mach_listen("git.felix.jbevent", 1, yabai_message, windows);
 }
 #endif

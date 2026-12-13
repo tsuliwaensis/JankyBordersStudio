@@ -39,8 +39,7 @@ struct table g_windows;
 struct table g_window_pins;
 struct mach_server g_mach_server;
 bool g_mission_control_active = false;
-struct settings g_settings = { .enabled = true,
-                               .active_window = { .stype = COLOR_STYLE_SOLID,
+struct settings g_settings = { .active_window = { .stype = COLOR_STYLE_SOLID,
                                                   .colors = { 0xffe1e3e4, 0xffe1e3e4,
                                                               0xffe1e3e4, 0xffe1e3e4 } },
                                .inactive_window = { .stype = COLOR_STYLE_SOLID,
@@ -48,7 +47,6 @@ struct settings g_settings = { .enabled = true,
                                .background = { .stype = COLOR_STYLE_SOLID,
                                                .colors = { 0x00000000 }    },
                                .border_width = 4.f,
-                               .blur_radius = 0,
                                .border_style = BORDER_STYLE_ROUND,
                                .hidpi = false,
                                .force_cg = true,
@@ -207,11 +205,13 @@ static void event_callback(CFMachPortRef port, void* message, CFIndex size, void
 }
 
 void load_symbols() {
+  // Register SkyLight's managed-window support before opening any border
+  // connections. AppKit used to load this component as a dependency.
+  void* management = dlopen("/System/Library/PrivateFrameworks/WindowManagement.framework/WindowManagement",
+                            RTLD_LAZY | RTLD_LOCAL | RTLD_NODELETE);
+  if (management) dlclose(management);
   if (__builtin_available(macOS 26.0, *)) {
-    void* lib = dlopen("/System/Library/PrivateFrameworks/SkyLight.framework/SkyLight", RTLD_LAZY | RTLD_LOCAL);
-    if (lib) {
-      JBSLSWindowIteratorGetCornerRadii = dlsym(lib, "SLSWindowIteratorGetCornerRadii");
-    }
+    JBSLSWindowIteratorGetCornerRadii = dlsym(RTLD_DEFAULT, "SLSWindowIteratorGetCornerRadii");
   }
 }
 
@@ -254,10 +254,12 @@ int main(int argc, char** argv) {
 
   uint32_t update_mask = parse_settings(&g_settings, argc - 1, argv + 1);
   mach_port_t server_port = mach_get_bs_port(BS_NAME);
-  if (server_port && start_only) error("A borders daemon already owns the service.\n");
-  if (server_port && update_mask) {
-    return send_args_to_server(server_port, argc, argv, update_only) ? EXIT_SUCCESS : EXIT_FAILURE;
-  } else if (server_port) {
+  if (server_port) {
+    bool update = !start_only && update_mask;
+    bool sent = update && send_args_to_server(server_port, argc, argv, update_only);
+    mach_port_deallocate(mach_task_self(), server_port);
+    if (start_only) error("A borders daemon already owns the service.\n");
+    if (update) return sent ? EXIT_SUCCESS : EXIT_FAILURE;
     error("A borders instance is already running and no valid arguments"
           " where provided. To modify properties of the running instance"
           " provide them as arguments.\n");
@@ -267,7 +269,7 @@ int main(int argc, char** argv) {
   load_symbols();
   pid_for_task(mach_task_self(), &g_pid);
   table_init(&g_window_pins, 64, hash_windows, cmp_windows);
-  table_init(&g_windows, 1024, hash_windows, cmp_windows);
+  table_init(&g_windows, 64, hash_windows, cmp_windows);
 
   g_server_port = create_connection_server_port();
 

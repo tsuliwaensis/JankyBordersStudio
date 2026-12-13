@@ -1,6 +1,8 @@
-.DS_Store
 /build
+/pulls
+.DS_Store
 xcuserdata
 *.xcuserdata
 *.code-workspace
+default.profraw
 .ez_cli.json

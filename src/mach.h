@@ -7,6 +7,7 @@
 // GNU General Public License v3.0. See LICENSE for details.
 
 #pragma once
+#include <CoreFoundation/CoreFoundation.h>
 #include <mach/mach.h>
 #include <stdbool.h>
 
@@ -22,15 +23,10 @@ struct mach_message {
 typedef MACH_HANDLER(mach_handler);
 
 struct mach_server {
-  bool is_running;
-  ipc_space_t task;
-  mach_port_t port;
-  mach_port_t bs_port;
-
   mach_handler* handler;
 };
 
 mach_port_t mach_get_bs_port(char* bs_name);
-bool mach_register_port(mach_port_t port, char* name);
+bool mach_listen(char* name, mach_port_msgcount_t queue_limit, CFMachPortCallBack callback, void* info);
 bool mach_server_begin(struct mach_server* mach_server, mach_handler handler);
 bool mach_send_message(mach_port_t port, void* message, uint32_t len);

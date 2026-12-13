@@ -122,27 +122,23 @@ static inline void execute_config_file(const char* name, const char* filename) {
   exit(EXIT_FAILURE);
 }
 
-static inline CFArrayRef cfarray_of_cfnumbers(void* values, size_t size, CFIndex count, CFNumberType type) {
-  if (count <= 0) {
-    return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+static inline CFArrayRef cfarray_of_cfnumbers(const void* values, size_t size, CFIndex count, CFNumberType type) {
+  if (count <= 0) return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+
+  CFNumberRef local[16];
+  CFNumberRef* numbers = count <= 16 ? local : calloc((size_t)count, sizeof(*numbers));
+  if (!numbers) return NULL;
+
+  CFIndex used = 0;
+  for (; used < count; ++used) {
+    numbers[used] = CFNumberCreate(NULL, type, (const char*)values + size * (size_t)used);
+    if (!numbers[used]) break;
   }
-
-  CFNumberRef* temp = calloc((size_t)count, sizeof(CFNumberRef));
-  if (!temp) return NULL;
-
-  for (CFIndex i = 0; i < count; ++i) {
-    temp[i] = CFNumberCreate(NULL, type, ((char *)values) + (size * (size_t)i));
+  CFArrayRef array = NULL;
+  if (used == count) {
+    array = CFArrayCreate(NULL, (const void**)numbers, count, &kCFTypeArrayCallBacks);
   }
-
-  CFArrayRef result = CFArrayCreate(NULL,
-                                    (const void **)temp,
-                                    count,
-                                    &kCFTypeArrayCallBacks);
-
-  for (CFIndex i = 0; i < count; ++i) {
-    if (temp[i]) CFRelease(temp[i]);
-  }
-  free(temp);
-
-  return result;
+  for (CFIndex i = 0; i < used; ++i) CFRelease(numbers[i]);
+  if (numbers != local) free(numbers);
+  return array;
 }

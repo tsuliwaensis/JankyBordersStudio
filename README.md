@@ -2,7 +2,7 @@
 
 <img align="right" width="25%" src="images/00-Main.png" alt="Preview">
 
-JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](https://github.com/FelixKratz/JankyBorders). Alongside a UI, this build incorporates several upstream pull requests that remained unmerged at the time of creation:
+JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](https://github.com/FelixKratz/JankyBorders). Alongside a UI, this build incorporates the following upstream pull requests:
 
 - [#191 fix: memory leak from unreleased CGContext on resize and orphaned borders](https://github.com/FelixKratz/JankyBorders/pull/191)
 - [#195 Fix undefined behavior and unsafe fallback paths in events and drawings](https://github.com/FelixKratz/JankyBorders/pull/195)
@@ -15,6 +15,7 @@ JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](http
 - [#210 fix mission control bug in macos 27](https://github.com/FelixKratz/JankyBorders/pull/210)
 - [#211 add fade_duration option to fade border colors on focus change](https://github.com/FelixKratz/JankyBorders/pull/211)
 - [#212 Fix order=above border flicker in Firefox](https://github.com/FelixKratz/JankyBorders/pull/212)
+- [#215 Reduce CoreGraphics backing-store memory with border strips](https://github.com/FelixKratz/JankyBorders/pull/215)
 
 ---
 
@@ -28,7 +29,8 @@ JankyBorders Studio.app/
     ├── Info.plist
     ├── Library/
     │   └── LaunchAgents/
-    │       └── com.rhpt.JankyBordersStudio.daemon.plist
+    │       ├── com.rhpt.JankyBordersStudio.daemon.plist
+    │       └── com.rhpt.JankyBordersStudio.daemon.v2.plist
     ├── MacOS/
     │   ├── JankyBorders Studio
     │   └── borders
@@ -55,7 +57,7 @@ Studio saves a local draft. On first launch it can import literal options from a
 JankyBorders Studio uses Apple's `SMAppService` (`ServiceManagement`) to run the headless background daemon at login:
 
 ### A. Borders Engine Daemon
-- **Bundled Agent Plist:** `JankyBorders Studio.app/Contents/Library/LaunchAgents/com.rhpt.JankyBordersStudio.daemon.plist`
+- **Bundled Agent Plist:** `JankyBorders Studio.app/Contents/Library/LaunchAgents/com.rhpt.JankyBordersStudio.daemon.v2.plist`
 - **What It Runs:** `Contents/MacOS/borders` with the startup-file lookup described above
 - **Key Properties:**
   - `AssociatedBundleIdentifiers = ["com.rhpt.JankyBordersStudio"]` paired with `SMAppService.agent(plistName:)` — Associates the daemon directly with **Janky Borders Studio** in macOS Login Items (`Background Task Management`), while `src/borders-Info.plist` embeds `CFBundleDisplayName` and `CFBundleName` as **Janky Borders**.
@@ -63,7 +65,7 @@ JankyBorders Studio uses Apple's `SMAppService` (`ServiceManagement`) to run the
   - `KeepAlive = { SuccessfulExit = false }` — Automatically restarts `borders` if it exits abnormally, while allowing **Stop Daemon** (`SIGTERM` → exit `0`) to keep it stopped without unregistering your Login Item.
   - `ProcessType = Interactive` — Prevents macOS QoS throttling so 120Hz `fade_duration` transitions and SkyLight window focus events stay instantaneous.
   - `JankyBorders Studio.app` does not need to stay open for borders to work.
-  - Studio can restart an outdated daemon running from its own bundle. When migrating a legacy login agent, it records the original plist and loaded state before switching jobs under their shared label. A registration failure triggers rollback. A pending approval keeps the recovery data and displays **Allow in Login Items…**. Service changes run in sequence.
+  - Studio can restart an outdated daemon running from its own bundle. When migrating a legacy login agent, it records the original plist and loaded state before switching to the bundled service. A registration failure triggers rollback. A pending approval keeps the recovery data and displays **Allow in Login Items…**. Service changes run in sequence. Existing bundled login items migrate to the new agent label. Studio retains the previous registration until the replacement is enabled and completes the migration after any required approval.
 
 ### External and Homebrew daemons
 
@@ -75,13 +77,13 @@ Use **Switch to Bundled Engine** when Studio identifies an external installation
 
 ```bash
 # Inspect daemon status
-launchctl print gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
+launchctl print gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon.v2
 
 # Restart the background daemon immediately
-launchctl kickstart -k gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
+launchctl kickstart -k gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon.v2
 
 # Unload manually if needed
-launchctl bootout gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
+launchctl bootout gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon.v2
 ```
 
 ---
@@ -99,7 +101,7 @@ launchctl bootout gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
 | 4-Side | `active_color=0xTOP,0xRIGHT,0xBOTTOM,0xLEFT` | Independent clockwise per-side colors meeting at 45° mitered corners. Setting any side to `0%` opacity leaves it undrawn. |
 | Gradient | `gradient(top_left=0x...,bottom_right=0x...)` or `gradient(top_right=0x...,bottom_left=0x...)` | Diagonal linear gradient with direction selector and **Swap** button. |
 | Outer Glow Toggle | `glow(<solid\|sides\|gradient>)` | Enables outer glow shadow on solid, 2-side, 4-side, or gradient borders. |
-| Enable Inactive Window Borders | `inactive_color=0x00000000` (off) / saved color (on) | Toggles outlines on unfocused windows on or off while preserving your configured inactive color style and enabling `renderer=layer` when off. |
+| Enable Inactive Window Borders | `inactive_color=0x00000000` (off) / saved color (on) | Toggles outlines on unfocused windows on or off while preserving your configured inactive color style and enabling `renderer=layer` when off. With Active Window Only off, the daemon releases each unfocused window’s border surfaces once its inactive style is fully transparent and any fade finishes. Refocusing recreates them. |
 | Window Background Fill | `background_color=0xAARRGGBB` (`0x00000000` when off) | Translucent interior tint behind windows (visible when `order=below`; gradients disallowed per engine spec). |
 
 #### Style & Motion
@@ -120,7 +122,7 @@ launchctl bootout gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon
 
 | Setting | Option | Notes |
 | :--- | :--- | :--- |
-| Rendering Backend | `renderer=cg\|layer` | `cg` (default) uses CoreGraphics with a nine-slice corner cache, and each border is stacked directly with its own window. `layer` composites via backing-store-free CoreAnimation `CALayer`s, but macOS stacks those windows above all other windows, so it is only used while inactive borders are invisible (or with Active Window Only); otherwise borders fall back to CoreGraphics. The panel shows which renderer is actually in effect. |
+| Rendering Backend | `renderer=cg\|layer` | `cg` (default) draws eligible borders in four narrow strips and caches corners for uniform solid rounded borders, and each border is stacked directly with its own window. `layer` composites via backing-store-free CoreAnimation `CALayer`s, but macOS stacks those windows above all other windows, so it is only used while inactive borders are invisible (or with Active Window Only); otherwise borders fall back to CoreGraphics. The panel shows which renderer is actually in effect. |
 | Active Window Only | `active_only=on\|off` | Keeps a single border window alive and moves it with focus to minimize WindowServer memory. |
 | Accessibility Focus Resolution | `ax_focus=on\|off` | The badge reports the helper's effective focus mode or **Helper status unavailable**. When the helper lacks access, it continues tracking focus through WindowServer. **Grant Access…** requests authorization from the helper and opens System Settings. The panel provides version-specific guidance, including **System & App Protection Override** on macOS 27+. |
 
@@ -178,8 +180,8 @@ All options below can be passed on startup, placed in `~/.config/borders/borders
 
 | Option | Values | Default | Introduced By | Description |
 | :--- | :--- | :--- | :--- | :--- |
-| `active_only=<boolean>` | `on`, `off` | `off` | **PR-196** | Only draws and keeps a border window alive for the currently focused window (detaching and reusing the single border instance as focus changes), lowering backing-surface / WindowServer memory usage. When `on`, `inactive_color` has no visible effect. |
-| `renderer=<cg\|layer>` | `cg`, `layer` | `cg` | **PR-208** | Selects the rendering backend. `cg` (default) renders into a CoreGraphics window context, and each border is stacked directly with its own window. `layer` renders via CoreAnimation (`CAContext` / `CALayer` nine-slice templates + `CAGradientLayer`) on a backing-store-free type-5 SkyLight window. macOS stacks those windows above all regular windows, so `layer` is only used while inactive borders are invisible (fully transparent `inactive_color`, no visible `background_color` with `order=below`) or with `active_only=on`; otherwise borders fall back to `cg` automatically (also used if `layer` symbols are unavailable). |
+| `active_only=<boolean>` | `on`, `off` | `off` | **PR-196** | Only draws and keeps a border alive for the currently focused window (detaching and reusing the single border instance as focus changes), lowering backing-surface / WindowServer memory usage. When `on`, `inactive_color` has no visible effect. |
+| `renderer=<cg\|layer>` | `cg`, `layer` | `cg` | **PR-208**, **PR-215** | Selects the rendering backend. `cg` (default) draws each eligible border into four edge windows stacked with the target. `layer` renders via CoreAnimation (`CAContext` / `CALayer` nine-slice templates + `CAGradientLayer`) on a backing-store-free type-5 SkyLight window. macOS stacks those windows above all regular windows, so `layer` is only used while inactive borders are invisible (fully transparent `inactive_color`, no visible `background_color` with `order=below`) or with `active_only=on`; otherwise borders fall back to `cg` automatically (also used if `layer` symbols are unavailable). |
 | `fade_duration=<float>` | Non-negative finite float (ms) | `0` | **PR-210**, **PR-211** | Duration in milliseconds of the smoothstep color and glow transition when focus moves between windows: the unfocused window fades toward `inactive_color` while the newly focused window fades toward `active_color`. `0` disables the transition. |
 
 ### Expanded `<color>` & `glow(...)` Syntax (`active_color`, `inactive_color`, `background_color`)
@@ -258,7 +260,7 @@ borders "${options[@]}"
 
 ## Summary of Merged Pull Requests & Technical Reconciliations
 
-This repository merges 11 upstream pull requests onto `JankyBorders` (base commit `a7297ca7d1933f3a30b12e8f10750e8d84eeee1e`) in `src/`:
+This repository merges 12 upstream pull requests onto `JankyBorders` (base commit `a7297ca7d1933f3a30b12e8f10750e8d84eeee1e`) in `src/`:
 
 | PR | Branch / Topic | Source Commit | Base Version | Key Changes Merged |
 | :--- | :--- | :--- | :--- | :--- |
@@ -273,6 +275,7 @@ This repository merges 11 upstream pull requests onto `JankyBorders` (base commi
 | [**PR-210**](https://github.com/FelixKratz/JankyBorders/pull/210) | Mission Control + `fade` + `glow(gradient)` | `fe8e98a` | `v1.9.0` | Added macOS 27+ Mission Control detection (`src/misc/mission_control.h`, tracking level-19 `WindowManager` display-sized backdrops to hide/restore borders via `g_mission_control_active` and `windows_hide_all`), combined `PR-203` + `PR-211` (`colors_lerp`), and added `CLAUDE.md`. |
 | [**PR-211**](https://github.com/FelixKratz/JankyBorders/pull/211) | `feat-focus-transition` | `a9e3807` | `v1.9.0` | Added `fade_duration=<float>`, 120Hz `dispatch_source_t` focus fade timer (`border_set_focused`, `border_fade_step`, `border_fade_stop`), smoothstep easing, premultiplied-alpha color interpolation, and fractional `float glow` shadow alpha. |
 | [**PR-212**](https://github.com/FelixKratz/JankyBorders/pull/212) | `fix-order-above-flicker` | `72a1186` | `v1.9.0` | Pinned focused, non-proxy borders when `order=above` to `sub_level + 1` in `SLSTransactionSetWindowSubLevel` (`src/border.c`) to prevent focused borders from flickering behind their target window. |
+| [**PR-215**](https://github.com/FelixKratz/JankyBorders/pull/215) | CoreGraphics border strips | `bb6b8c8` | `v1.9.0` | Allocates backing stores around the edges of eligible windows and releases each graphics context after drawing. |
 
 ### Technical Reconciliations & Conflict Resolutions
 
@@ -292,6 +295,7 @@ This repository merges 11 upstream pull requests onto `JankyBorders` (base commi
    - Combined main-queue `schedule_coalesced` (`g_focus_job` and `g_space_job`), GCD `DELAY_ASYNC_EXEC_ON_MAIN_THREAD` (`helpers.h`) for `mission_control_exit()`, adaptive space-change debouncing, and cached `sub_level` pinning on `order=above`.
 6. **Filter Table Globals & Standalone Unit Tests (`PR-205` + `PR-203`/`PR-210`):**
    - Placed `g_blacklist_enabled`, `g_blacklist`, `g_whitelist_enabled`, and `g_whitelist` in `src/parse.c` (`extern` in `src/border.h`) so both `borders` and `ColorStyleTests` link cleanly.
+7. **CoreGraphics strip rendering (PR-215).** Four nonoverlapping edge windows leave the transparent center unallocated. Small or fractional-size border frames, background fills, and yabai animation proxies use one full-size window. The strips share the target’s Space, stacking order and visibility. Each strip samples the same full-frame drawing coordinates so gradients, side colors, glow and focus fades line up across edges. CoreAnimation continues to use a single layer window.
 
 ---
 
@@ -306,6 +310,16 @@ xcodebuild -project JankyBordersStudio.xcodeproj -scheme 'JankyBorders Studio' -
 
 XCTest runs the C parser suite alongside Swift tests for configuration ownership, Bash argument round-tripping, daemon discovery, bundle filters, and login-agent recovery. Migration coverage includes a temporary launchd job and simulated registration and approval outcomes.
 
+Run the standalone CoreGraphics regression from the project root to compare strip and full-frame pixels at 1× and 2×.
+
+```sh
+mkdir -p build
+clang -O3 -std=c99 -Wl,-dead_strip tests/border_pieces_test.c src/animation.c src/hashtable.c src/layer.m -framework AppKit -framework CoreVideo -framework QuartzCore -F/System/Library/PrivateFrameworks -framework SkyLight -o build/border_pieces_test
+./build/border_pieces_test
+```
+
+The separate AppKit fixture in `tests/live_border_test.m` exercises live moves, resizes, focus, visibility, configuration changes and simulated yabai animations. It takes a test daemon PID, its matching client binary and the argument `strips`. Use a dedicated test session because the fixture changes the daemon’s live settings.
+
 ## Source Code Map
 
 | File | Purpose |
@@ -319,9 +333,9 @@ XCTest runs the C parser suite alongside Swift tests for configuration ownership
 | `ui/JankyBordersApp.swift` | `@main` SwiftUI app entry, `NavigationSplitView` shell, live search filter, keyboard shortcuts, `HelpWindowController`, `AboutStudioView`, `LicenseWindowView`, and AppKit lifecycle delegate. |
 | `ui/Assets.xcassets` | macOS `AppIcon.appiconset` (16px – 1024px) compiled by Xcode `actool`. |
 | `ui/generate_icon.swift` | CoreGraphics utility script used to render the vector app icon artwork. |
-| `ui/com.rhpt.JankyBordersStudio.daemon.plist` | Bundled `SMAppService` agent plist copied to `Contents/Library/LaunchAgents/` for the background `borders` daemon. |
+| `ui/com.rhpt.JankyBordersStudio.daemon.v2.plist` | Bundled `SMAppService` agent for the background daemon. The previous plist is retained for migration. |
 | `src/borders-Info.plist` | Embedded `__TEXT,__info_plist` metadata for `borders` (`Janky Borders`, `com.rhpt.JankyBordersStudio.daemon`). |
-| `src/*` | Merged C99/ObjC `borders` daemon (`v1.9.0` + PRs `#191`–`#212` + macOS 27 modal, lifecycle, and safety fixes). |
+| `src/*` | Merged C99/ObjC `borders` daemon (`v1.9.0` + PRs `#191`–`#215` + macOS 27 modal, lifecycle, and safety fixes). |
 | `tests/color_style_test.c` | C unit tests (`ColorStyleTests` target) for color/glow/gradient/per-side parsing, interpolation, layer fallback, modal window filtering, focus lookup, and `apply-to` / `reset-override`. |
 | `tests/JankyBordersTests.swift` | XCTest bundle (`JankyBordersStudioTests` target) verifying Swift models, `bordersrc` round-trip serialization, daemon/process helpers, Help windows, bundled license, and executing `ColorStyleTests`. |
 | `ui/BordersrcFile.swift` | Startup-file discovery, generated-file recognition, backup, and explicit adoption. |

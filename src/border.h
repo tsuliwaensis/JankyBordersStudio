@@ -20,6 +20,7 @@
 #define BORDER_STYLE_ROUND  'r'
 #define BORDER_STYLE_ROUND_UNIFORM 'u'
 #define BORDER_STYLE_SQUARE 's'
+#define BORDER_MAX_PIECES 4
 #define BORDER_PADDING 8.0
 #define BORDER_TSMN 3.27f
 
@@ -41,17 +42,14 @@ struct color_style {
 };
 
 struct settings {
-  bool enabled;
   bool reset_override;
   uint32_t apply_to;
 
   struct color_style active_window;
   struct color_style inactive_window;
-  struct color_style corner_mask;
   struct color_style background;
 
   float border_width;
-  float blur_radius;
   char border_style;
   bool hidpi;
   bool show_background;
@@ -115,12 +113,6 @@ extern struct table g_whitelist;
 
 struct layer_border;
 
-struct event_buffer {
-  bool disable_coalescing;
-  volatile bool is_coalescing;
-  int64_t last_coalesce_attempt;
-};
-
 struct border {
   pthread_mutex_t mutex;
   volatile int ref_count;
@@ -135,8 +127,9 @@ struct border {
   bool fresh_surface;
   bool interior_painted;
 
-  // Level and sub level of the target window, refetched when stale_props is set
+  // Stacking properties of the target, refetched when stale_props is set
   bool stale_props;
+  bool has_visible_sheet;
   int level;
   int sub_level;
 
@@ -145,7 +138,9 @@ struct border {
   uint64_t applied_sid;
 
   uint64_t sid;
-  uint32_t wid;
+  int num_pieces;
+  uint32_t wids[BORDER_MAX_PIECES];
+  CGRect pieces[BORDER_MAX_PIECES];
   uint32_t target_wid;
 
   float radius;
@@ -155,7 +150,6 @@ struct border {
   CGRect frame;
   CGRect target_bounds;
   CGRect drawing_bounds;
-  CGContextRef context;
 
   struct nine_slice_cache nine_slice;
 
@@ -164,7 +158,6 @@ struct border {
   bool layer_failed;
 
   struct animation animation;
-  struct event_buffer event_buffer;
 
   // Only meaningful while fade_timer is running, otherwise focused decides
   float focus_level;
@@ -176,7 +169,7 @@ struct border {
   struct border* proxy;
   volatile uint32_t external_proxy_wid;
 
-  struct settings setting_override;
+  struct settings* setting_override;
 
   uint64_t update_generation;
 };

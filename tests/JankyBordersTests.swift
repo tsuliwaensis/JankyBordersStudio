@@ -11,6 +11,105 @@ import ServiceManagement
 @testable import JankyBordersStudio
 
 final class JankyBordersTests: XCTestCase {
+    func testBundledAgentMigrationKeepsOldUntilReplacementEnabled() async throws {
+        var old: SMAppService.Status = .enabled
+        var new: SMAppService.Status = .notFound
+        var registrations = 0
+        var removals = 0
+        func migrate() async throws -> Bool {
+            try await BundledAgentMigration.migrate(
+                oldStatus: { old }, newStatus: { new },
+                register: {
+                    registrations += 1
+                    new = .requiresApproval
+                },
+                unregisterOld: {
+                    removals += 1
+                    old = .notRegistered
+                })
+        }
+
+        let pending = try await migrate()
+        XCTAssertFalse(pending)
+        XCTAssertEqual(old, .enabled)
+        XCTAssertEqual(registrations, 1)
+        XCTAssertEqual(removals, 0)
+        new = .enabled
+        let migrated = try await migrate()
+        XCTAssertTrue(migrated)
+        XCTAssertEqual(old, .notRegistered)
+        XCTAssertEqual(registrations, 1)
+        XCTAssertEqual(removals, 1)
+        let repeated = try await migrate()
+        XCTAssertFalse(repeated)
+        XCTAssertEqual(removals, 1)
+    }
+
+    func testBundledAgentMigrationPreservesOldOnRegistrationFailure() async {
+        var removed = false
+        do {
+            _ = try await BundledAgentMigration.migrate(
+                oldStatus: { .enabled }, newStatus: { .notRegistered },
+                register: { throw StudioError("registration failed") },
+                unregisterOld: { removed = true })
+            XCTFail("Expected registration failure")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "registration failed")
+        }
+        XCTAssertFalse(removed)
+    }
+
+    func testBundledAgentMigrationLeavesDisabledRegistrationAlone() async throws {
+        var registered = false
+        let migrated = try await BundledAgentMigration.migrate(
+            oldStatus: { .notRegistered }, newStatus: { .notFound },
+            register: { registered = true },
+            unregisterOld: { XCTFail("Disabled item should not be removed") })
+        XCTAssertFalse(migrated)
+        XCTAssertFalse(registered)
+    }
+
+    func testBundledAgentMigrationRetriesFailedOldRemoval() async throws {
+        var old: SMAppService.Status = .enabled
+        var attempts = 0
+        func migrate() async throws -> Bool {
+            try await BundledAgentMigration.migrate(
+                oldStatus: { old }, newStatus: { .enabled },
+                register: { XCTFail("Replacement is already enabled") },
+                unregisterOld: {
+                    attempts += 1
+                    if attempts == 1 { throw StudioError("unregister failed") }
+                    old = .notRegistered
+                })
+        }
+        do {
+            _ = try await migrate()
+            XCTFail("Expected unregistration failure")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "unregister failed")
+        }
+        XCTAssertEqual(old, .enabled)
+        let migrated = try await migrate()
+        XCTAssertTrue(migrated)
+        XCTAssertEqual(old, .notRegistered)
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testLaunchAgentSigningFailureDetection() {
+        XCTAssertTrue(BordersAppStore.agentHasSigningFailure(
+            "state = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n"
+        ))
+        XCTAssertTrue(BordersAppStore.agentHasSigningFailure(
+            "state = spawn scheduled\n\tlast exit reason = OS_REASON_CODESIGNING\n"
+        ))
+        XCTAssertFalse(BordersAppStore.agentHasSigningFailure(
+            "state = waiting\n\tlast exit code = 0\n"
+        ))
+        XCTAssertFalse(BordersAppStore.agentHasSigningFailure(
+            "last exit code = 178: EX_CONFIG\n"
+        ))
+    }
+
     func testARGBColorParsingAndHexFormatting() {
         let parsed = ARGBColor.parse("0xffcba6f7")
         XCTAssertNotNil(parsed)
