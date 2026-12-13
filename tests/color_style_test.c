@@ -12,6 +12,7 @@
 #include <string.h>
 
 #include "../src/events.h"
+#include "../src/mach.h"
 #include "../src/parse.c"
 
 static unsigned long test_hash_str(void* key) {
@@ -61,7 +62,97 @@ static void assert_close(float actual, float expected) {
   assert(fabsf(actual - expected) < 0.0001f);
 }
 
+static void test_window_corner_radius(void) {
+  assert(window_corner_radius(NULL) == 9);
+  CFArrayRef empty = CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+  assert(window_corner_radius(empty) == 9);
+  CFRelease(empty);
+
+  int32_t radii[] = {0, 16, -1, INT32_MAX};
+  int32_t expected[] = {0, 16, 9, 9};
+  for (size_t i = 0; i < sizeof(radii) / sizeof(*radii); ++i) {
+    CFNumberRef value = CFNumberCreate(NULL, kCFNumberSInt32Type, &radii[i]);
+    const void* values[] = {value};
+    CFArrayRef array = CFArrayCreate(NULL, values, 1, &kCFTypeArrayCallBacks);
+    assert(window_corner_radius(array) == expected[i]);
+    CFRelease(array);
+    CFRelease(value);
+  }
+
+  const void* invalid[] = {CFSTR("not a number")};
+  CFArrayRef array = CFArrayCreate(NULL, invalid, 1, &kCFTypeArrayCallBacks);
+  assert(window_corner_radius(array) == 9);
+  CFRelease(array);
+}
+
+static void test_table_growth_and_reuse(void) {
+  struct table table;
+  table_init(&table, 64, test_hash_str, test_cmp_str);
+  char key[32];
+  int values[110];
+  for (int i = 0; i < 110; ++i) {
+    snprintf(key, sizeof(key), "window-%d", i);
+    _table_add(&table, key, strlen(key) + 1, &values[i]);
+  }
+  assert(table.count == 110 && table.capacity == 256);
+  for (int i = 0; i < 110; ++i) {
+    snprintf(key, sizeof(key), "window-%d", i);
+    assert(table_find(&table, key) == &values[i]);
+    if (i % 2 == 0) table_remove(&table, key);
+  }
+  assert(table.count == 55);
+  struct bucket** buckets = table.buckets;
+  table_clear(&table);
+  assert(table.count == 0 && table.buckets == buckets);
+  for (int i = 0; i < table.capacity; ++i) assert(!table.buckets[i]);
+  _table_add(&table, key, strlen(key) + 1, values);
+  assert(table_find(&table, key) == values);
+  table_free(&table);
+}
+
+static void test_number_arrays(void) {
+  int32_t values[17];
+  for (int i = 0; i < 17; ++i) values[i] = 100 + i;
+  const int counts[] = {0, 1, 4, 16, 17};
+  for (size_t i = 0; i < sizeof(counts) / sizeof(counts[0]); ++i) {
+    CFArrayRef array = cfarray_of_cfnumbers(values, sizeof(*values), counts[i], kCFNumberSInt32Type);
+    assert(array && CFArrayGetCount(array) == counts[i]);
+    for (int j = 0; j < counts[i]; ++j) {
+      int32_t value = 0;
+      assert(CFNumberGetValue(CFArrayGetValueAtIndex(array, j), kCFNumberSInt32Type, &value));
+      assert(value == values[j]);
+    }
+    CFRelease(array);
+  }
+}
+
+static void test_mach_payload(void) {
+  char payload[] = "width=5";
+  struct mach_message message = {
+    .header = { .msgh_size = sizeof(message), .msgh_bits = MACH_MSGH_BITS_COMPLEX },
+    .msgh_descriptor_count = 1,
+    .descriptor = { .type = MACH_MSG_OOL_DESCRIPTOR, .address = payload, .size = sizeof(payload) }
+  };
+  assert(mach_message_has_payload(&message, sizeof(message)));
+  assert(!mach_message_has_payload(&message, sizeof(message.header)));
+  message.header.msgh_bits = 0;
+  assert(!mach_message_has_payload(&message, sizeof(message)));
+  message.header.msgh_bits = MACH_MSGH_BITS_COMPLEX;
+  message.msgh_descriptor_count = 0;
+  assert(!mach_message_has_payload(&message, sizeof(message)));
+  message.msgh_descriptor_count = 1;
+  message.descriptor.type = MACH_MSG_PORT_DESCRIPTOR;
+  assert(!mach_message_has_payload(&message, sizeof(message)));
+  message.descriptor.type = MACH_MSG_OOL_DESCRIPTOR;
+  message.descriptor.address = NULL;
+  assert(!mach_message_has_payload(&message, sizeof(message)));
+}
+
 int main(void) {
+  test_mach_payload();
+  test_window_corner_radius();
+  test_table_growth_and_reuse();
+  test_number_arrays();
   table_init(&g_blacklist, 16, test_hash_str, test_cmp_str);
   table_init(&g_whitelist, 16, test_hash_str, test_cmp_str);
 
@@ -267,6 +358,31 @@ int main(void) {
   assert(!window_attributes_suitable(0, 8, 0x0, WINDOW_TAG_DOCUMENT | WINDOW_TAG_MODAL, false));
   assert(!window_attributes_suitable(22563, 0, 0x2, WINDOW_TAG_DOCUMENT | WINDOW_TAG_ATTACHED | WINDOW_TAG_IGNORES_CYCLE, true));
   assert(!window_attributes_suitable(22587, 0, 0x2, WINDOW_TAG_FLOATING | WINDOW_TAG_ATTACHED | WINDOW_TAG_IGNORES_CYCLE, true));
+  // WindowServer tags observed on an AppKit beginSheet: window and on
+  // ordinary addChildWindow: and NSPopover windows on the same parent.
+  const uint64_t sheet = 0x1000c2082ULL;
+  assert(window_attributes_suitable(22587, 0, 0x2, sheet, true));
+  assert(window_attributes_suitable(22587, 3, 0x2, sheet, true));
+  // Caps Lock text-input accessory observed on macOS 27.3.
+  assert(!window_attributes_suitable(22587, 3, 0x2, 0x1400c2082ULL, true));
+  assert(!window_blocks_focus(22587, 3, 0x2, 0x1400c2082ULL));
+
+  const int overlay_level = CGWindowLevelForKey(kCGOverlayWindowLevelKey);
+  const uint64_t click_through = WINDOW_TAG_DOCUMENT | WINDOW_TAG_IGNORES_EVENTS;
+  assert(!window_attributes_suitable(0, overlay_level, 0x2, click_through, true));
+  assert(!window_attributes_suitable(0, 0, 0x2, click_through | WINDOW_TAG_PREVENTS_ACTIVATION | WINDOW_TAG_MODAL, true));
+  assert(!window_blocks_focus(0, 0, 0x2, click_through | WINDOW_TAG_PREVENTS_ACTIVATION));
+  assert(window_attributes_suitable(0, overlay_level, 0x2, WINDOW_TAG_DOCUMENT, true));
+  assert(!window_attributes_suitable(0, 0, 0x2, sheet, true));
+  assert(!window_attributes_suitable(22587, 0, 0, sheet, false));
+  assert(!window_attributes_suitable(22587, 0, 0x2, sheet | WINDOW_TAG_IGNORES_EVENTS, true));
+  assert(!window_attributes_suitable(22587, 0, 0x2, sheet | WINDOW_TAG_PREVENTS_ACTIVATION, true));
+  assert(!window_attributes_suitable(22587, 0, 0x2, 0x1404c2081ULL, true));
+  assert(!window_attributes_suitable(22587, 0, 0x2, 0x1400c2481ULL, true));
+  // Same visible popover during dismissal, after AppKit detaches it.
+  assert(!window_attributes_suitable(0, 0, 0x2, 0x1400c2401ULL, true));
+  assert(!window_blocks_focus(0, 0, 0x2, 0x1400c2401ULL));
+  assert(window_attributes_suitable(0, 0, 0x2, 0x1400c2001ULL, true));
   assert(!window_attributes_suitable(0, 3, 0x2, WINDOW_TAG_FLOATING | WINDOW_TAG_IGNORES_CYCLE, true));
   assert(!window_attributes_suitable(0, 3, 0x2, WINDOW_TAG_IGNORES_CYCLE, true));
   assert(!window_attributes_suitable(0, -2147483601, 0x2, WINDOW_TAG_FLOATING | WINDOW_TAG_IGNORES_CYCLE, true));

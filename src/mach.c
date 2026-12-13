@@ -21,13 +21,9 @@ mach_port_t mach_get_bs_port(char* bs_name) {
   }
 
   mach_port_t port = 0;
-  if (bootstrap_look_up(bs_port,
-                        bs_name,
-                        &port   ) != KERN_SUCCESS) {
-    return 0;
-  }
-
-  return port;
+  kern_return_t result = bootstrap_look_up(bs_port, bs_name, &port);
+  mach_port_deallocate(task, bs_port);
+  return result == KERN_SUCCESS ? port : MACH_PORT_NULL;
 }
 
 bool mach_send_message(mach_port_t port, void* message, uint32_t len) {
@@ -62,13 +58,15 @@ bool mach_send_message(mach_port_t port, void* message, uint32_t len) {
 void mach_message_callback(CFMachPortRef port, void* data, CFIndex size, void* context) {
   struct mach_server* mach_server = context;
   struct mach_message* message = data;
-  mach_server->handler(message->descriptor.address, message->descriptor.size);
+  if (mach_message_has_payload(message, size)) {
+    mach_server->handler(message->descriptor.address, message->descriptor.size);
+  }
   mach_msg_destroy(&message->header);
 }
 
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"
-bool mach_register_port(mach_port_t port, char* name) {
+static bool mach_register_port(mach_port_t port, char* name) {
   mach_port_name_t task = mach_task_self();
   mach_port_t bs_port = 0;
 
@@ -78,61 +76,45 @@ bool mach_register_port(mach_port_t port, char* name) {
     return false;
   }
 
-  if (bootstrap_register(bs_port, name, port) != KERN_SUCCESS) {
-    return false;
-  }
-
-  return true;
+  kern_return_t result = bootstrap_register(bs_port, name, port);
+  mach_port_deallocate(task, bs_port);
+  return result == KERN_SUCCESS;
 }
+#pragma clang diagnostic pop
 
+bool mach_listen(char* name, mach_port_msgcount_t queue_limit, CFMachPortCallBack callback, void* info) {
+  ipc_space_t task = mach_task_self();
+  mach_port_t port;
+  mach_port_options_t options = {
+    .flags = MPO_QLIMIT | MPO_INSERT_SEND_RIGHT,
+    .mpl = { .mpl_qlimit = queue_limit }
+  };
+  if (mach_port_construct(task, &options, 0, &port) != KERN_SUCCESS) return false;
 
-bool mach_server_begin(struct mach_server* mach_server, mach_handler handler) {
-  mach_server->task = mach_task_self();
-
-  if (mach_port_allocate(mach_server->task,
-                         MACH_PORT_RIGHT_RECEIVE,
-                         &mach_server->port      ) != KERN_SUCCESS) {
-    return false;
-  }
-
-  struct mach_port_limits limits = {};
-  limits.mpl_qlimit = MACH_PORT_QLIMIT_LARGE;
-
-  if (mach_port_set_attributes(mach_server->task,
-                               mach_server->port,
-                               MACH_PORT_LIMITS_INFO,
-                               (mach_port_info_t)&limits,
-                               MACH_PORT_LIMITS_INFO_COUNT) != KERN_SUCCESS) {
-    return false;
-  }
-
-  if (mach_port_insert_right(mach_server->task,
-                             mach_server->port,
-                             mach_server->port,
-                             MACH_MSG_TYPE_MAKE_SEND) != KERN_SUCCESS) {
-    return false;
-  }
-
-  if (!mach_register_port(mach_server->port, BS_NAME)) return false;
-
-  mach_server->handler = handler;
-  mach_server->is_running = true;
-
-  CFMachPortContext context = {0, (void*)mach_server};
-
-  CFMachPortRef cf_mach_port = CFMachPortCreateWithPort(NULL,
-                                                        mach_server->port,
-                                                        mach_message_callback,
-                                                        &context,
-                                                        false                );
-
-  CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(NULL,
-                                                            cf_mach_port,
-                                                            0            );
+  CFMachPortContext context = { .info = info };
+  CFRunLoopSourceRef source = NULL;
+  CFMachPortRef listener = CFMachPortCreateWithPort(NULL, port, callback, &context, NULL);
+  if (!listener) goto fail;
+  source = CFMachPortCreateRunLoopSource(NULL, listener, 0);
+  if (!source || !mach_register_port(port, name)) goto fail;
 
   CFRunLoopAddSource(CFRunLoopGetMain(), source, kCFRunLoopDefaultMode);
   CFRelease(source);
-  CFRelease(cf_mach_port);
+  CFRelease(listener);
+  mach_port_deallocate(task, port); // The service keeps its receive right for its lifetime.
   return true;
+
+fail:
+  if (source) CFRelease(source);
+  if (listener) {
+    CFMachPortInvalidate(listener);
+    CFRelease(listener);
+  }
+  mach_port_destruct(task, port, -1, 0);
+  return false;
 }
-#pragma clang diagnostic pop
+
+bool mach_server_begin(struct mach_server* server, mach_handler handler) {
+  server->handler = handler;
+  return mach_listen(BS_NAME, MACH_PORT_QLIMIT_LARGE, mach_message_callback, server);
+}

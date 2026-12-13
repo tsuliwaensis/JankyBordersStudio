@@ -97,5 +97,5 @@ static mach_port_t (* CGSGetConnectionPortById)(int) = NULL;
 
 mach_port_t create_connection_server_port() {
   CGSGetConnectionPortById = macho_find_symbol("/System/Library/PrivateFrameworks/SkyLight.framework/Versions/A/SkyLight", "_CGSGetConnectionPortById");
-  return CGSGetConnectionPortById(SLSMainConnectionID());
+  return CGSGetConnectionPortById ? CGSGetConnectionPortById(SLSMainConnectionID()) : MACH_PORT_NULL;
 }

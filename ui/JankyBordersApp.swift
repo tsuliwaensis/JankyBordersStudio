@@ -579,6 +579,12 @@ final class JankyBordersAppDelegate: NSObject, NSApplicationDelegate {
         // The background borders daemon runs independently of the Studio UI process
         return true
     }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // A directly launched daemon can outlive Studio in its process
+        // coalition. Do not leave the exited UI registered as a foreground app.
+        NSApp.setActivationPolicy(.accessory)
+    }
 }
 
 @main

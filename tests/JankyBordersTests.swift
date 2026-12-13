@@ -11,6 +11,122 @@ import ServiceManagement
 @testable import JankyBordersStudio
 
 final class JankyBordersTests: XCTestCase {
+    func testBundledAgentMigrationKeepsOldUntilReplacementEnabled() async throws {
+        var old: SMAppService.Status = .enabled
+        var new: SMAppService.Status = .notFound
+        var registrations = 0
+        var removals = 0
+        func migrate() async throws -> Bool {
+            try await BundledAgentMigration.migrate(
+                oldStatus: { old }, newStatus: { new },
+                register: {
+                    registrations += 1
+                    new = .requiresApproval
+                },
+                unregisterOld: {
+                    removals += 1
+                    old = .notRegistered
+                })
+        }
+
+        let pending = try await migrate()
+        XCTAssertFalse(pending)
+        XCTAssertEqual(old, .enabled)
+        XCTAssertEqual(registrations, 1)
+        XCTAssertEqual(removals, 0)
+        new = .enabled
+        let migrated = try await migrate()
+        XCTAssertTrue(migrated)
+        XCTAssertEqual(old, .notRegistered)
+        XCTAssertEqual(registrations, 1)
+        XCTAssertEqual(removals, 1)
+        let repeated = try await migrate()
+        XCTAssertFalse(repeated)
+        XCTAssertEqual(removals, 1)
+    }
+
+    func testBundledAgentMigrationPreservesOldOnRegistrationFailure() async {
+        var removed = false
+        do {
+            _ = try await BundledAgentMigration.migrate(
+                oldStatus: { .enabled }, newStatus: { .notRegistered },
+                register: { throw StudioError("registration failed") },
+                unregisterOld: { removed = true })
+            XCTFail("Expected registration failure")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "registration failed")
+        }
+        XCTAssertFalse(removed)
+    }
+
+    func testBundledAgentMigrationLeavesDisabledRegistrationAlone() async throws {
+        var registered = false
+        let migrated = try await BundledAgentMigration.migrate(
+            oldStatus: { .notRegistered }, newStatus: { .notFound },
+            register: { registered = true },
+            unregisterOld: { XCTFail("Disabled item should not be removed") })
+        XCTAssertFalse(migrated)
+        XCTAssertFalse(registered)
+    }
+
+    func testBundledAgentMigrationRetriesFailedOldRemoval() async throws {
+        var old: SMAppService.Status = .enabled
+        var attempts = 0
+        func migrate() async throws -> Bool {
+            try await BundledAgentMigration.migrate(
+                oldStatus: { old }, newStatus: { .enabled },
+                register: { XCTFail("Replacement is already enabled") },
+                unregisterOld: {
+                    attempts += 1
+                    if attempts == 1 { throw StudioError("unregister failed") }
+                    old = .notRegistered
+                })
+        }
+        do {
+            _ = try await migrate()
+            XCTFail("Expected unregistration failure")
+        } catch {
+            XCTAssertEqual(error.localizedDescription, "unregister failed")
+        }
+        XCTAssertEqual(old, .enabled)
+        let migrated = try await migrate()
+        XCTAssertTrue(migrated)
+        XCTAssertEqual(old, .notRegistered)
+        XCTAssertEqual(attempts, 2)
+    }
+
+    func testBundledAgentLaunchDuringMigration() throws {
+        let pending = BundledAgentStatus(current: .requiresApproval, legacy: .enabled)
+        XCTAssertTrue(pending.requiresApproval)
+        XCTAssertFalse(pending.shouldMigrate)
+        XCTAssertEqual(try pending.launchLabel(), BordersAppStore.legacyDaemonAgentLabel)
+
+        let ready = BundledAgentStatus(current: .enabled, legacy: .enabled)
+        XCTAssertTrue(ready.shouldMigrate)
+        XCTAssertEqual(try ready.launchLabel(), BordersAppStore.daemonAgentLabel)
+
+        XCTAssertThrowsError(try BundledAgentStatus(current: .requiresApproval, legacy: .notRegistered).launchLabel())
+        XCTAssertNil(try BundledAgentStatus(current: .notRegistered, legacy: .notRegistered).launchLabel())
+    }
+
+    func testUnapprovedLegacyAgentDoesNotRegisterReplacement() async throws {
+        let migrated = try await BundledAgentMigration.migrate(
+            oldStatus: { .requiresApproval }, newStatus: { .notRegistered },
+            register: { XCTFail("Do not bypass the previous approval decision") },
+            unregisterOld: { XCTFail("Keep the previous registration") })
+        XCTAssertFalse(migrated)
+    }
+
+    func testLaunchAgentFailureDetection() {
+        let config = "state = spawn scheduled\n\tlast exit code = 78: EX_CONFIG\n"
+        let signing = "last exit reason = OS_REASON_CODESIGNING\n"
+        XCTAssertEqual(BordersAppStore.agentLaunchFailure(config), "configuration")
+        XCTAssertEqual(BordersAppStore.agentLaunchFailure(signing), "signing")
+        XCTAssertEqual(BordersAppStore.agentLaunchFailure(config + signing), "signing")
+        XCTAssertNil(BordersAppStore.agentLaunchFailure("state = waiting\n\tlast exit code = 0\n"))
+        XCTAssertNil(BordersAppStore.agentLaunchFailure("last exit code = 178: EX_CONFIG\n"))
+    }
+
     func testARGBColorParsingAndHexFormatting() {
         let parsed = ARGBColor.parse("0xffcba6f7")
         XCTAssertNotNil(parsed)
@@ -229,7 +345,7 @@ final class JankyBordersTests: XCTestCase {
     func testBundledDaemonPathDetectionAndPIDFormatting() {
         XCTAssertTrue(
             BordersAppStore.isBundledBordersExecutablePath(
-                "/Applications/JankyBorders Studio.app/Contents/MacOS/borders",
+                Bundle.main.bundleURL.appendingPathComponent("Contents/MacOS/borders").path,
                 expectedBundledPath: "/opt/other/borders"
             )
         )
@@ -254,6 +370,22 @@ final class JankyBordersTests: XCTestCase {
             ).statusLabel,
             "External Homebrew Daemon (PID 37248)"
         )
+    }
+
+    @MainActor
+    func testBothBundledAgentDefinitionsLaunchTheEmbeddedEngine() throws {
+        let bundle = Bundle.main.bundleURL
+        let directory = bundle.appendingPathComponent("Contents/Library/LaunchAgents")
+        for (name, label) in [(BordersAppStore.daemonAgentPlistName, BordersAppStore.daemonAgentLabel),
+                              (BordersAppStore.legacyDaemonAgentPlistName, BordersAppStore.legacyDaemonAgentLabel)] {
+            let data = try Data(contentsOf: directory.appendingPathComponent(name))
+            let plist = try XCTUnwrap(PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any])
+            XCTAssertEqual(plist["Label"] as? String, label)
+            XCTAssertEqual(plist["AssociatedBundleIdentifiers"] as? [String], [BordersAppStore.appBundleIdentifier])
+            let program = try XCTUnwrap(plist["BundleProgram"] as? String)
+            XCTAssertEqual(program, "Contents/MacOS/borders")
+            XCTAssertTrue(FileManager.default.isExecutableFile(atPath: bundle.appendingPathComponent(program).path))
+        }
     }
 
     func testBundledLicenseResourcePresent() throws {
@@ -362,7 +494,7 @@ final class ProjectReviewRegressionTests: XCTestCase {
         )
     }
 
-    func testLoginMigrationRecoveryAndPendingApproval() throws {
+    func testLoginMigrationRecoveryAndPendingApproval() async throws {
         for initialLoad in [true, false] {
             let root = try temporaryHome()
             let legacy = root.appendingPathComponent("legacy.plist")
@@ -375,8 +507,8 @@ final class ProjectReviewRegressionTests: XCTestCase {
             var failUnload = initialLoad
             var failRegister = true
             var registrations = 0
-            func enable() throws {
-                try migration.enable(status: { status }, loaded: { loaded }, unload: {
+            func enable() async throws {
+                try await migration.enable(status: { status }, loaded: { loaded }, unload: {
                     if failUnload { throw StudioError("unload failed") }
                     loaded = false
                 }, load: { loaded = true }, register: {
@@ -386,25 +518,69 @@ final class ProjectReviewRegressionTests: XCTestCase {
                 })
             }
             if initialLoad {
-                XCTAssertThrowsError(try enable())
+                do {
+                    try await enable()
+                    XCTFail("Expected unload to fail")
+                } catch let error as StudioError {
+                    XCTAssertEqual(error.message, "unload failed")
+                }
                 XCTAssertEqual(registrations, 0)
                 XCTAssertTrue(loaded)
                 XCTAssertEqual(try Data(contentsOf: legacy), original)
             }
             failUnload = false
-            XCTAssertThrowsError(try enable())
+            do {
+                try await enable()
+                XCTFail("Expected registration to fail")
+            } catch let error as StudioError {
+                XCTAssertEqual(error.message, "registration failed")
+            }
             XCTAssertEqual(loaded, initialLoad)
             XCTAssertEqual(try Data(contentsOf: legacy), original)
             failRegister = false
-            try enable()
+            try await enable()
             XCTAssertFalse(loaded)
             XCTAssertTrue(FileManager.default.fileExists(atPath: recovery.path))
             XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
-            try enable() // Re-entry after Studio exits while approval is pending.
+            try await enable() // Re-entry after Studio exits while approval is pending.
             XCTAssertEqual(registrations, 2)
             status = .enabled
-            try enable()
+            try await enable()
             XCTAssertFalse(FileManager.default.fileExists(atPath: recovery.path))
+        }
+    }
+
+    func testMigrationPreservesAnEditDuringUnload() async throws {
+        let root = try temporaryHome()
+        let legacy = root.appendingPathComponent("legacy.plist")
+        let recovery = root.appendingPathComponent("recovery.plist")
+        let edited = Data("changed while unloading".utf8)
+        try Data("original".utf8).write(to: legacy)
+        do {
+            try await LoginAgentMigration(legacy: legacy, recovery: recovery).enable(
+                status: { .notRegistered }, loaded: { true }, unload: { try edited.write(to: legacy) },
+                load: { XCTFail("Do not load an edited file") }, register: { XCTFail("Expected migration to stop") })
+            XCTFail("Expected a conflict")
+        } catch let error as StudioError {
+            XCTAssertTrue(error.message.contains(recovery.path))
+        }
+        XCTAssertEqual(try Data(contentsOf: legacy), edited)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: recovery.path))
+    }
+
+    func testMigrationUnloadsLegacyFileWhenReplacementAlreadyRegistered() async throws {
+        for status in [SMAppService.Status.enabled, .requiresApproval] {
+            let root = try temporaryHome()
+            let legacy = root.appendingPathComponent("legacy.plist")
+            let recovery = root.appendingPathComponent("recovery.plist")
+            try Data("original".utf8).write(to: legacy)
+            var loaded = true
+            try await LoginAgentMigration(legacy: legacy, recovery: recovery).enable(
+                status: { status }, loaded: { loaded }, unload: { loaded = false },
+                load: { XCTFail("Unexpected rollback") }, register: { XCTFail("Already registered") })
+            XCTAssertFalse(loaded)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: legacy.path))
+            XCTAssertEqual(FileManager.default.fileExists(atPath: recovery.path), status == .requiresApproval)
         }
     }
 
@@ -441,7 +617,7 @@ final class ProjectReviewRegressionTests: XCTestCase {
         let migration = LoginAgentMigration(legacy: original, recovery: recovery)
         var state = SMAppService.Status.notRegistered
         func migrate(_ register: () throws -> Void) async throws {
-            try await migration.enableAsync(
+            try await migration.enable(
                 status: { state },
                 loaded: loaded,
                 unload: { try await ctl(["bootout", job]) },

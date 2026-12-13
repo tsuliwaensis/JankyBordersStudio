@@ -67,8 +67,10 @@ struct ToastMessage: Identifiable, Equatable {
 @MainActor
 final class BordersAppStore: ObservableObject {
     static let appBundleIdentifier = "com.rhpt.JankyBordersStudio"
-    static let daemonAgentLabel = "com.rhpt.JankyBordersStudio.daemon"
-    static let daemonAgentPlistName = "com.rhpt.JankyBordersStudio.daemon.plist"
+    nonisolated static let legacyDaemonAgentLabel = "com.rhpt.JankyBordersStudio.daemon"
+    static let legacyDaemonAgentPlistName = legacyDaemonAgentLabel + ".plist"
+    nonisolated static let daemonAgentLabel = "com.rhpt.JankyBordersStudio.daemon.v2"
+    static let daemonAgentPlistName = daemonAgentLabel + ".plist"
     static let homebrewAgentLabel = "homebrew.mxcl.borders"
 
     @Published var config: BordersConfiguration {
@@ -101,6 +103,7 @@ final class BordersAppStore: ObservableObject {
     private var observedStart: Date?
     private var engineJob: String?
     private var changingService = false
+    private var lastMigrationAttempt: BundledAgentStatus?
     private var replayedProcess: Date?
     private let updateQueue = DispatchQueue(label: "com.rhpt.JankyBordersStudio.updates")
 
@@ -162,6 +165,7 @@ final class BordersAppStore: ObservableObject {
         statusTimer = Timer.scheduledTimer(withTimeInterval: 2.5, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 self?.refreshSystemStatus()
+                self?.migrateBundledAgentIfNeeded()
             }
         }
     }
@@ -189,7 +193,7 @@ final class BordersAppStore: ObservableObject {
     }
 
     var daemonPlistURL: URL {
-        launchAgentsDir.appendingPathComponent("\(Self.daemonAgentLabel).plist")
+        launchAgentsDir.appendingPathComponent("\(Self.legacyDaemonAgentLabel).plist")
     }
 
     var homebrewPlistURL: URL {
@@ -198,6 +202,14 @@ final class BordersAppStore: ObservableObject {
 
     private var daemonService: SMAppService {
         SMAppService.agent(plistName: Self.daemonAgentPlistName)
+    }
+
+    private var legacyDaemonService: SMAppService {
+        SMAppService.agent(plistName: Self.legacyDaemonAgentPlistName)
+    }
+
+    private var bundledAgentStatus: BundledAgentStatus {
+        BundledAgentStatus(current: daemonService.status, legacy: legacyDaemonService.status)
     }
 
     var hasBundledDaemonPlist: Bool {
@@ -209,11 +221,11 @@ final class BordersAppStore: ObservableObject {
     // MARK: - Status Inspection
 
     func refreshSystemStatus() {
-        let dStatus = daemonService.status
-        daemonLoginRequiresApproval = dStatus == .requiresApproval
-        daemonLoginEnabled = dStatus == .enabled
+        let status = bundledAgentStatus
+        daemonLoginRequiresApproval = status.requiresApproval
+        daemonLoginEnabled = status.enabledLabel != nil
         if !hasBundledDaemonPlist && FileManager.default.fileExists(atPath: daemonPlistURL.path) {
-            daemonLoginEnabled = (try? jobInfo(Self.daemonAgentLabel)) != nil
+            daemonLoginEnabled = (try? jobInfo(Self.legacyDaemonAgentLabel)) != nil
         }
         daemonState = inspectRunningDaemon()
         reconcileWindowOverrides()
@@ -225,7 +237,7 @@ final class BordersAppStore: ObservableObject {
         } else {
             replayedProcess = nil
         }
-        if dStatus == .enabled && FileManager.default.fileExists(atPath: migration.recovery.path)
+        if status.current == .enabled && FileManager.default.fileExists(atPath: migration.recovery.path)
             && !FileManager.default.fileExists(atPath: daemonPlistURL.path)
             && ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
             && Bundle.main.bundlePath.hasPrefix("/Applications/") {
@@ -262,32 +274,68 @@ final class BordersAppStore: ObservableObject {
         return try result.checked("Inspect login item")
     }
 
-    private func jobPID(_ label: String) -> Int32? {
-        guard let output = try? jobInfo(label) else { return nil }
-        for line in output.components(separatedBy: .newlines) {
+    private static func jobPID(in output: String) -> Int32? {
+        for line in output.split(separator: "\n") {
             let value = line.trimmingCharacters(in: .whitespaces)
             if value.hasPrefix("pid = ") { return Int32(value.dropFirst(6)) }
         }
         return nil
     }
 
+    private func jobPID(_ label: String) -> Int32? {
+        guard let output = try? jobInfo(label) else { return nil }
+        return Self.jobPID(in: output)
+    }
+
     private func jobPIDAsync(_ label: String) async -> Int32? {
         guard let output = try? await jobInfoAsync(label) else { return nil }
-        for line in output.components(separatedBy: .newlines) {
-            let value = line.trimmingCharacters(in: .whitespaces)
-            if value.hasPrefix("pid = ") { return Int32(value.dropFirst(6)) }
-        }
-        return nil
+        return Self.jobPID(in: output)
     }
 
     private func enableBundledAgent() async throws {
         try saveBordersrcSilently(config)
         await registerAppBundleWithLaunchServices()
-        try await migration.enableAsync(status: { daemonService.status },
-                                        loaded: { try await self.jobInfoAsync(Self.daemonAgentLabel) != nil },
-                                        unload: { try await self.launchctlAsync(["bootout", "\(self.domain)/\(Self.daemonAgentLabel)"]) },
-                                        load: { try await self.launchctlAsync(["bootstrap", self.domain, self.daemonPlistURL.path]) },
-                                        register: { try daemonService.register() })
+        try await migration.enable(
+            status: { daemonService.status },
+            loaded: { try await self.jobInfoAsync(Self.legacyDaemonAgentLabel) != nil },
+            unload: { try await self.launchctlAsync(["bootout", "\(self.domain)/\(Self.legacyDaemonAgentLabel)"]) },
+            load: { try await self.launchctlAsync(["bootstrap", self.domain, self.daemonPlistURL.path]) },
+            register: { try daemonService.register() }
+        )
+    }
+
+    private func migrateBundledAgentIfNeeded() {
+        guard !changingService, hasBundledDaemonPlist,
+              ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] == nil
+        else { return }
+        if !Bundle.main.bundlePath.hasPrefix("/Applications/"),
+           FileManager.default.fileExists(atPath: "/Applications/JankyBorders Studio.app") {
+            return
+        }
+        // The status timer polls every 2.5 seconds. Retry on a status
+        // transition or next launch, not on every tick after a failure.
+        let status = bundledAgentStatus
+        guard status != lastMigrationAttempt else { return }
+        lastMigrationAttempt = status
+        guard status.shouldMigrate else { return }
+        changeService {
+            await self.registerAppBundleWithLaunchServices()
+            let migrated = try await BundledAgentMigration.migrate(
+                oldStatus: { self.legacyDaemonService.status },
+                newStatus: { self.daemonService.status },
+                register: { try self.daemonService.register() },
+                unregisterOld: { try await self.legacyDaemonService.unregister() }
+            )
+            self.refreshSystemStatus()
+            if migrated, self.daemonState == .stopped {
+                // RunAtLoad may already have started the new job. Never
+                // terminate a live engine merely to finish registration.
+                try await self.startEngine()
+            } else if self.daemonLoginRequiresApproval {
+                self.showToast(icon: "exclamationmark.shield.fill", text: "Approve the replacement login item in Login Items")
+            }
+            self.refreshSystemStatus()
+        }
     }
 
     /// Migrates legacy ~/Library/LaunchAgents plists (which macOS groups under the developer
@@ -335,8 +383,8 @@ final class BordersAppStore: ObservableObject {
                 let plistPath = daemonPlistURL.path
                 changeService {
                     await self.registerAppBundleWithLaunchServices()
-                    if try await self.jobInfoAsync(Self.daemonAgentLabel) != nil {
-                        try await self.launchctlAsync(["bootout", "gui/\(uid)/\(Self.daemonAgentLabel)"])
+                    if try await self.jobInfoAsync(Self.legacyDaemonAgentLabel) != nil {
+                        try await self.launchctlAsync(["bootout", "gui/\(uid)/\(Self.legacyDaemonAgentLabel)"])
                     }
                     try await self.launchctlAsync(["bootstrap", self.domain, plistPath])
                     self.refreshSystemStatus()
@@ -345,6 +393,7 @@ final class BordersAppStore: ObservableObject {
         }
 
         refreshSystemStatus()
+        migrateBundledAgentIfNeeded()
     }
 
     private func registerAppBundleWithLaunchServices() async {
@@ -458,7 +507,7 @@ final class BordersAppStore: ObservableObject {
             return path.hasSuffix("/borders")
         }
         guard !candidates.isEmpty else { return .stopped }
-        for label in [Self.daemonAgentLabel, Self.homebrewAgentLabel] {
+        for label in [Self.daemonAgentLabel, Self.legacyDaemonAgentLabel, Self.homebrewAgentLabel] {
             if let pid = jobPID(label), candidates.contains(pid), let state = classify(pid, job: label) { return state }
         }
         let windows = CGWindowListCopyWindowInfo(.optionAll, kCGNullWindowID) as? [[String: Any]] ?? []
@@ -490,14 +539,14 @@ final class BordersAppStore: ObservableObject {
         }
         var job = engineJob
         if job == nil {
-            for label in [Self.homebrewAgentLabel, Self.daemonAgentLabel] {
+            for label in [Self.homebrewAgentLabel, Self.daemonAgentLabel, Self.legacyDaemonAgentLabel] {
                 if await jobPIDAsync(label) == pid {
                     job = label
                     break
                 }
             }
         }
-        if let job, job == Self.homebrewAgentLabel || FileManager.default.fileExists(atPath: daemonPlistURL.path) {
+        if let job, job == Self.homebrewAgentLabel || (job == Self.legacyDaemonAgentLabel && FileManager.default.fileExists(atPath: daemonPlistURL.path)) {
             guard await jobPIDAsync(job) == pid else { throw StudioError("The login service changed.") }
             try await launchctlAsync(["bootout", "\(domain)/\(job)"])
         } else {
@@ -530,38 +579,88 @@ final class BordersAppStore: ObservableObject {
         changeService { try await self.startEngine() }
     }
 
-    private func startEngine() async throws {
+    private func startEngine(restarting: Bool = false) async throws {
         let binPath = bundledBordersPath
         guard FileManager.default.isExecutableFile(atPath: binPath) else {
             showToast(icon: "exclamationmark.triangle.fill", text: "Bundled borders binary not found", isError: true)
             return
         }
 
-        refreshSystemStatus()
-        guard daemonState == .stopped else {
+        // Check approval, configuration and write access before interrupting
+        // a working daemon, including an external engine being switched out.
+        let agent = try bundledAgentStatus.launchLabel()
+        let fileAgent = agent == nil && FileManager.default.fileExists(atPath: daemonPlistURL.path)
+        if !restarting { refreshSystemStatus() }
+        guard restarting || daemonState == .stopped else {
             report(StudioError("Start skipped. " + daemonState.statusLabel))
             return
         }
-        if daemonLoginRequiresApproval { throw StudioError("Approve the login item before starting it.") }
-        if hasBundledDaemonPlist && daemonService.status == .enabled {
+        if agent != nil {
             try saveBordersrcSilently(config)
-            try await launchctlAsync(["kickstart", "-k", "\(domain)/\(Self.daemonAgentLabel)"])
-        } else if FileManager.default.fileExists(atPath: daemonPlistURL.path) {
+        } else if fileAgent {
             try writeDaemonLaunchAgentPlist()
-            if try await jobInfoAsync(Self.daemonAgentLabel) == nil { try await launchctlAsync(["bootstrap", domain, daemonPlistURL.path]) }
-            try await launchctlAsync(["kickstart", "-k", "\(domain)/\(Self.daemonAgentLabel)"])
+        } else {
+            try config.validateFilters()
+        }
+        if restarting {
+            try await stopIdentifiedDaemon()
+            refreshSystemStatus()
+            guard daemonState == .stopped else {
+                throw StudioError("Restart skipped. " + daemonState.statusLabel)
+            }
+        }
+        var launchError: Error?
+        if let agent {
+            // launchctl can report a rejected launch immediately or return
+            // success before launchd records the job's exit reason.
+            do { try await launchctlAsync(["kickstart", "\(domain)/\(agent)"]) }
+            catch { launchError = error }
+        } else if fileAgent {
+            if try await jobInfoAsync(Self.legacyDaemonAgentLabel) == nil {
+                try await launchctlAsync(["bootstrap", domain, daemonPlistURL.path])
+            }
+            try await launchctlAsync(["kickstart", "\(domain)/\(Self.legacyDaemonAgentLabel)"])
         } else {
             try launchDaemonProcessDirectly(binPath: binPath)
         }
+        if try await waitForBundledDaemon() { return }
+
+        // A rebuilt app can have a different signing category from the
+        // registered service. Start this session directly if launchd rejects
+        // the executable while retaining the existing login registration.
+        if let agent, daemonState == .stopped,
+           let info = try await jobInfoAsync(agent),
+           let failure = Self.agentLaunchFailure(info) {
+            try launchDaemonProcessDirectly(binPath: binPath)
+            if try await waitForBundledDaemon() {
+                showToast(icon: "exclamationmark.triangle.fill",
+                          text: "Daemon running for this session. Login item reported a \(failure) error.",
+                          isError: true)
+                return
+            }
+        }
+        if let launchError { throw launchError }
+        throw StudioError("The bundled daemon did not start. " + daemonState.statusLabel)
+    }
+
+    nonisolated static func agentLaunchFailure(_ info: String) -> String? {
+        // EX_CONFIG can also indicate a configuration problem unrelated to signing.
+        let lines = info.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }
+        if lines.contains("last exit reason = OS_REASON_CODESIGNING") { return "signing" }
+        if lines.contains("last exit code = 78: EX_CONFIG") { return "configuration" }
+        return nil
+    }
+
+    private func waitForBundledDaemon() async throws -> Bool {
         for _ in 0..<25 {
             try await Task.sleep(for: .milliseconds(100))
             refreshSystemStatus()
             if daemonState.isBundled {
                 showToast(icon: "power", text: daemonState.statusLabel)
-                return
+                return true
             }
         }
-        throw StudioError("The bundled daemon did not start. " + daemonState.statusLabel)
+        return false
     }
 
     private func launchDaemonProcessDirectly(binPath: String) throws {
@@ -585,10 +684,7 @@ final class BordersAppStore: ObservableObject {
     }
 
     func restartBundledDaemon() {
-        changeService {
-            try await self.stopIdentifiedDaemon()
-            try await self.startEngine()
-        }
+        changeService { try await self.startEngine(restarting: true) }
     }
 
     func switchFromExternalToBundledDaemon() {
@@ -718,19 +814,33 @@ final class BordersAppStore: ObservableObject {
     private func changeLoginRegistration(_ enabled: Bool) async throws {
         if enabled {
             if daemonState == .unverified { throw StudioError("Verify the running daemon before switching login services.") }
-            if let pid = daemonState.pid, await jobPIDAsync(Self.daemonAgentLabel) != pid {
-                try await stopIdentifiedDaemon()
-            }
             if hasBundledDaemonPlist {
+                // Registration can fail or require approval. Leave the current
+                // engine running until launchd can take over from it.
+                let previous = daemonState
+                let previousStart = observedStart
                 try await enableBundledAgent()
+                if daemonService.status == .enabled, let pid = previous.pid,
+                   let job = try await jobInfoAsync(Self.daemonAgentLabel),
+                   Self.jobPID(in: job) != pid {
+                    refreshSystemStatus()
+                    if daemonState == previous && observedStart == previousStart {
+                        try await startEngine(restarting: true)
+                        return
+                    }
+                }
             } else {
                 try writeDaemonLaunchAgentPlist()
-                if try await jobInfoAsync(Self.daemonAgentLabel) == nil { try await launchctlAsync(["bootstrap", domain, daemonPlistURL.path]) }
+                if daemonState.isRunning { try await stopIdentifiedDaemon() }
+                if try await jobInfoAsync(Self.legacyDaemonAgentLabel) == nil { try await launchctlAsync(["bootstrap", domain, daemonPlistURL.path]) }
             }
         } else {
+            // If either removal fails, do not leave a legacy registration
+            // behind that could cause the timer to register v2 again.
+            if legacyDaemonService.status == .enabled || legacyDaemonService.status == .requiresApproval { try await legacyDaemonService.unregister() }
             if daemonService.status == .enabled || daemonService.status == .requiresApproval { try await daemonService.unregister() }
             if FileManager.default.fileExists(atPath: daemonPlistURL.path) {
-                if try await jobInfoAsync(Self.daemonAgentLabel) != nil { try await launchctlAsync(["bootout", "\(domain)/\(Self.daemonAgentLabel)"]) }
+                if try await jobInfoAsync(Self.legacyDaemonAgentLabel) != nil { try await launchctlAsync(["bootout", "\(domain)/\(Self.legacyDaemonAgentLabel)"]) }
                 try FileManager.default.removeItem(at: daemonPlistURL)
             }
             if FileManager.default.fileExists(atPath: migration.recovery.path) {
@@ -761,7 +871,7 @@ final class BordersAppStore: ObservableObject {
 
         let plistDict: [String: Any] = [
             "AssociatedBundleIdentifiers": [Self.appBundleIdentifier],
-            "Label": Self.daemonAgentLabel,
+            "Label": Self.legacyDaemonAgentLabel,
             "ProgramArguments": programArgs,
             "EnvironmentVariables": [
                 "LANG": "en_US.UTF-8",

@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Overview
 
-JankyBorders (`borders`) is a small C99/Objective-C daemon for macOS 14.0+ that draws colored borders around windows. It does **not** use the Accessibility API for tracking windows by default. Instead it talks directly to the WindowServer through the private **SkyLight** framework (`SLS*` / `SL*` functions), creating its own overlay windows positioned relative to each target window. The user-facing option reference is the man page source in `docs/borders.1.scd` (scdoc), rendered to `docs/borders.1`.
+JankyBorders (`borders`) is a small C99/Objective-C daemon for macOS 26.6+ that draws colored borders around windows. It does **not** use the Accessibility API for tracking windows by default. Instead it talks directly to the WindowServer through the private **SkyLight** framework (`SLS*` / `SL*` functions), creating its own overlay windows positioned relative to each target window. The user-facing option reference is in `README.md`.
 
 ## Build
 
@@ -40,7 +40,7 @@ The Xcode project defines four targets:
 - `active_only=on` keeps only the focused window's border alive, detaching and reusing the existing border instance on focus switches.
 
 ### Renderers (`layer.m` and `border.c`)
-- **`renderer=cg` (default):** `src/border.c` draws into a CoreGraphics window context using a cached nine-slice fast path for uniform solid rounded borders, ring-only clears, and `border_draw_slow` for gradients, glows, per-side colors, and square styles.
+- **`renderer=cg` (default):** `src/border.c` draws eligible borders in four strips with temporary CoreGraphics contexts using a cached nine-slice fast path for uniform solid rounded borders, ring-only clears, and `border_draw_slow` for gradients, glows, per-side colors, and square styles.
 - **`renderer=layer` (opt-in):** `src/layer.m` creates a backing-store-free type-5 SkyLight window attached to a `CAContext` / `CALayer` tree, stretching a small nine-slice template via `CALayer.contentsCenter` (plus `CAGradientLayer` for gradients). WindowServer does not order these windows relative to their target window (they stack above every regular window of the same level), so `settings_layer_allowed()` in `border.h` only allows them while inactive borders are invisible (fully transparent `inactive_color`, no visible `background_color` with `order=below`) or `active_only=on`. Otherwise every border falls back to CoreGraphics; `border_update_internal` and `message_handler` recreate border windows whenever that decision flips at runtime.
 
 ### Event flow, debouncing, and Mission Control
