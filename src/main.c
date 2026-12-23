@@ -46,6 +46,7 @@ struct settings g_settings = { .active_window = { .stype = COLOR_STYLE_SOLID,
                                .background = { .stype = COLOR_STYLE_SOLID,
                                                .colors = { 0x00000000 }    },
                                .border_width = 4.f,
+                               .border_gap = 0.f,
                                .border_style = BORDER_STYLE_ROUND,
                                .hidpi = false,
                                .force_cg = true,
@@ -77,23 +78,12 @@ static TABLE_COMPARE_FUNC(cmp_blacklist) {
   return strcmp((char*)key_a, (char*)key_b) == 0;
 }
 
-static bool apply_message(void* data, uint32_t len) {
-  char* message = data;
-
-  // The IPC payload is attacker-controlled: reject anything that is not a
-  // non-empty, NUL-terminated blob so the strlen-based walks below stay in
-  // bounds instead of running off the end of the received message.
-  if (!message || len == 0 || message[len - 1] != '\0') return false;
-  char* end = message + len;
-
-  uint32_t wid = 0;
-  bool reset = false;
-  int expected_pid = 0;
-  for (char* arg = message; arg < end && *arg; arg += strlen(arg) + 1) {
-    if (sscanf(arg, "reset-override=%u", &wid) == 1) reset = true;
-    else if (strncmp(arg, "apply-to=", 9) == 0) sscanf(arg, "apply-to=%u", &wid);
-    else if (strncmp(arg, "owner-pid=", 10) == 0) sscanf(arg, "owner-pid=%d", &expected_pid);
-  }
+static bool apply_arguments(int count, char** args) {
+  struct settings old = g_settings, next = old;
+  unsigned old_filters = filter_revision;
+  if (!parse_settings(&next, count, args)) return false;
+  uint32_t wid = next.apply_to;
+  int expected_pid = next.owner_pid;
   if (wid) {
     int owner = window_owner_connection(wid);
     if (expected_pid) {
@@ -101,15 +91,19 @@ static bool apply_message(void* data, uint32_t len) {
       if (!owner || SLSConnectionGetPID(owner, &actual) != kCGErrorSuccess || actual != expected_pid)
         return false;
     }
-    if (reset) {
+    if (next.reset_override) {
       windows_forget_pin(wid);
     } else {
       if (!owner) return false;
       struct pinned_settings* pin = calloc(1, sizeof(*pin));
       if (!pin) return false;
       pin->owner_connection = owner;
-      for (char* arg = message; arg < end && *arg; arg += strlen(arg) + 1)
-        parse_pinned_field(pin, arg);
+      pin->values = next;
+      for (int i = 0; i < count; ++i) pin->fields |= pinned_fields(args[i]);
+      if (!pin->fields) {
+        free(pin);
+        return false;
+      }
       windows_forget_pin(wid);
       table_add(&g_window_pins, &wid, pin);
     }
@@ -123,12 +117,7 @@ static bool apply_message(void* data, uint32_t len) {
     return true;
   }
 
-  struct settings old = g_settings;
-  unsigned old_filters = filter_revision;
-  while (message < end && *message) {
-    parse_settings(&g_settings, 1, &message);
-    message += strlen(message) + 1;
-  }
+  g_settings = next;
   uint32_t update_mask = settings_delta(&old, &g_settings, old_filters != filter_revision);
   for (int i = 0; i < g_window_pins.capacity; ++i) {
     for (struct bucket* pin = g_window_pins.buckets[i]; pin; pin = pin->next) {
@@ -149,31 +138,23 @@ static bool apply_message(void* data, uint32_t len) {
   return true;
 }
 
+static bool apply_message(void* data, uint32_t len) {
+  char** args;
+  int count;
+  if (!mach_decode_arguments(data, len, &args, &count)) return false;
+  bool applied = apply_arguments(count, args);
+  free(args);
+  return applied;
+}
+
 static void message_handler(void* data, uint32_t len) {
   apply_message(data, len);
 }
 
 static bool send_args_to_server(mach_port_t port, int argc, char** argv, bool acknowledge) {
-  if (argc <= 1) return false;
-  size_t message_length = 1;
-  size_t argl[argc];
-
-  for (int i = 1; i < argc; i++) {
-    argl[i] = strlen(argv[i]);
-    message_length += argl[i] + 1;
-  }
-
-  if (message_length > UINT32_MAX) return false;
-  char* message = malloc(message_length);
-  if (!message) return false;
-  char* temp = message;
-
-  for (int i = 1; i < argc; i++) {
-    memcpy(temp, argv[i], argl[i]);
-    temp += argl[i];
-    *temp++ = '\0';
-  }
-  *temp++ = '\0';
+  uint32_t message_length;
+  void* message;
+  if (!mach_encode_arguments(argc - 1, argv + 1, &message, &message_length)) return false;
 
   bool sent = false;
   CFMessagePortRef studio = acknowledge ? CFMessagePortCreateRemote(NULL, STUDIO_PORT_NAME) : NULL;
@@ -252,6 +233,7 @@ int main(int argc, char** argv) {
   g_settings.ax_focus = ax_check_trust(true);
 
   uint32_t update_mask = parse_settings(&g_settings, argc - 1, argv + 1);
+  if (argc > 1 && !update_mask) error("Invalid borders command or window target.\n");
   mach_port_t server_port = mach_get_bs_port(BS_NAME);
   if (server_port) {
     bool update = !start_only && update_mask;
@@ -265,6 +247,7 @@ int main(int argc, char** argv) {
   }
 
   if (update_only) error("The borders daemon is unavailable.\n");
+  if (g_settings.apply_to) error("Window overrides require a running daemon.\n");
   load_symbols();
   pid_for_task(mach_task_self(), &g_pid);
   table_init(&g_window_pins, 64, hash_windows, cmp_windows);

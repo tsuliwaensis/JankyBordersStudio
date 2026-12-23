@@ -9,6 +9,9 @@
 #include <bootstrap.h>
 #include <CoreFoundation/CoreFoundation.h>
 #include "mach.h"
+#include <limits.h>
+#include <stdlib.h>
+#include <string.h>
 
 mach_port_t mach_get_bs_port(char* bs_name) {
   mach_port_name_t task = mach_task_self();
@@ -117,4 +120,91 @@ fail:
 bool mach_server_begin(struct mach_server* server, mach_handler handler) {
   server->handler = handler;
   return mach_listen(BS_NAME, MACH_PORT_QLIMIT_LARGE, mach_message_callback, server);
+}
+
+// Bounded command codec adapted from qeesung/JankyBorders.
+bool mach_encode_arguments(int count,
+                           char** arguments,
+                           void** payload,
+                           uint32_t* payload_size) {
+  if (!payload || !payload_size) return false;
+  *payload = NULL;
+  *payload_size = 0;
+  if (count <= 0 || !arguments) return false;
+
+  size_t size = 1;
+  for (int i = 0; i < count; ++i) {
+    if (!arguments[i] || arguments[i][0] == '\0') return false;
+    size_t argument_length = strlen(arguments[i]);
+    if (argument_length == SIZE_MAX) return false;
+    size_t argument_size = argument_length + 1;
+    if (argument_size > MACH_MESSAGE_MAX_PAYLOAD - size) return false;
+    size += argument_size;
+  }
+
+  char* encoded = calloc(size, 1);
+  if (!encoded) return false;
+
+  char* cursor = encoded;
+  for (int i = 0; i < count; ++i) {
+    size_t argument_size = strlen(arguments[i]) + 1;
+    memcpy(cursor, arguments[i], argument_size);
+    cursor += argument_size;
+  }
+
+  *payload = encoded;
+  *payload_size = (uint32_t)size;
+  return true;
+}
+
+bool mach_decode_arguments(void* payload,
+                           uint32_t payload_size,
+                           char*** arguments,
+                           int* count) {
+  if (!arguments || !count) return false;
+  *arguments = NULL;
+  *count = 0;
+  if (!payload || payload_size < 3
+      || payload_size > MACH_MESSAGE_MAX_PAYLOAD) {
+    return false;
+  }
+
+  char* cursor = payload;
+  char* end = cursor + payload_size;
+  size_t argument_count = 0;
+  bool found_end = false;
+
+  while (cursor < end) {
+    char* terminator = memchr(cursor, '\0', (size_t)(end - cursor));
+    if (!terminator) return false;
+    if (terminator == cursor) {
+      size_t trailing_size = (size_t)(end - (terminator + 1));
+      // Releases before the bounded codec over-allocated one trailing byte per
+      // argument. Accept exactly that legacy shape, but no arbitrary suffix.
+      found_end = argument_count > 0
+                  && (trailing_size == 0
+                      || trailing_size == argument_count);
+      if (!found_end) return false;
+      for (char* byte = terminator + 1; byte < end; ++byte)
+        if (*byte != '\0') return false;
+      break;
+    }
+    if (argument_count == INT_MAX) return false;
+    ++argument_count;
+    cursor = terminator + 1;
+  }
+
+  if (!found_end) return false;
+  char** decoded = calloc(argument_count, sizeof(char*));
+  if (!decoded) return false;
+
+  cursor = payload;
+  for (size_t i = 0; i < argument_count; ++i) {
+    decoded[i] = cursor;
+    cursor += strlen(cursor) + 1;
+  }
+
+  *arguments = decoded;
+  *count = (int)argument_count;
+  return true;
 }

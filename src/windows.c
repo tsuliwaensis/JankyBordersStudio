@@ -11,8 +11,10 @@
 #include "hashtable.h"
 #include "border.h"
 #include "misc/ax.h"
+#include "misc/mission_state.h"
 #include <string.h>
 #include <time.h>
+#include <limits.h>
 #include <libproc.h>
 
 extern struct table g_window_pins;
@@ -158,8 +160,8 @@ static bool app_allowed(pid_t pid) {
       && (!g_blacklist_enabled || !matches_app(&g_blacklist, bundle, stem, identifier, executable, legacy));
 }
 
-uint32_t windows_active_window_id(int cid) {
-  if (g_settings.ax_focus && AXIsProcessTrusted()) return ax_get_front_window(cid);
+static uint32_t resolve_active_window(int cid, bool* complete) {
+  if (g_settings.ax_focus && AXIsProcessTrusted()) return ax_resolve_front_window(cid, complete);
 
   uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
   closing_windows_prune(now);
@@ -169,7 +171,12 @@ uint32_t windows_active_window_id(int cid) {
   for (int i = 0; i < count; ++i) {
     ignored[i] = g_closing_windows[i].wid;
   }
-  return get_front_window_excluding(cid, ignored, count);
+  return resolve_front_window(cid, complete, ignored, count);
+}
+
+uint32_t windows_active_window_id(int cid) {
+  bool complete;
+  return resolve_active_window(cid, &complete);
 }
 
 #define MAX_PENDING_WINDOWS 64
@@ -256,19 +263,25 @@ static void windows_remove_all_except(struct table* windows, uint32_t wid) {
   if (removed_window) windows_update_notifications(windows);
 }
 
-bool windows_window_create(struct table* windows, uint32_t wid, uint64_t sid) {
-  if (windows_is_closing(wid)) return false;
+static bool create_window(struct table* windows, uint32_t wid, uint64_t sid, bool* transient) {
+  if (transient) *transient = false;
+  if (g_settings.paused || windows_is_closing(wid)) return false;
 
   bool window_created = false;
   int cid = SLSMainConnectionID();
   int wid_cid = 0;
-  SLSGetWindowOwner(cid, wid, &wid_cid);
-
   pid_t pid = 0;
-  SLSConnectionGetPID(wid_cid, &pid);
+  if (SLSGetWindowOwner(cid, wid, &wid_cid) != kCGErrorSuccess || !wid_cid
+      || SLSConnectionGetPID(wid_cid, &pid) != kCGErrorSuccess || pid <= 0) {
+    if (transient) *transient = true;
+    return false;
+  }
 
   if (pid == g_pid || !app_allowed(pid)) return false;
-  if (g_settings.active_only && wid != windows_active_window_id(cid)) return false;
+  // The focus resolver already selected this window. A second query here
+  // can disagree mid-transition and discard a still valid active border.
+  if (!transient && g_settings.active_only && wid != windows_active_window_id(cid)) return false;
+  if (transient) *transient = true;
 
   CFArrayRef target_ref = cfarray_of_cfnumbers(&wid,
                                                sizeof(uint32_t),
@@ -282,6 +295,7 @@ bool windows_window_create(struct table* windows, uint32_t wid, uint64_t sid) {
     CFTypeRef iterator = SLSWindowQueryResultCopyWindows(query);
     if (iterator && SLSWindowIteratorGetCount(iterator) > 0) {
       if (SLSWindowIteratorAdvance(iterator)) {
+        if (transient) *transient = false;
         if (window_suitable(iterator)) {
           struct border* border = table_find(windows, &wid);
           if (!border) {
@@ -303,6 +317,7 @@ bool windows_window_create(struct table* windows, uint32_t wid, uint64_t sid) {
             } else {
               border = border_create();
             }
+            if (!border) goto release_query;
             table_add(windows, &wid, border);
             window_created = true;
           }
@@ -326,12 +341,17 @@ bool windows_window_create(struct table* windows, uint32_t wid, uint64_t sid) {
         }
       }
     }
+release_query:
     if (iterator) CFRelease(iterator);
     CFRelease(query);
   }
   CFRelease(target_ref);
 
   return window_created;
+}
+
+bool windows_window_create(struct table* windows, uint32_t wid, uint64_t sid) {
+  return create_window(windows, wid, sid, NULL);
 }
 
 static void windows_remove_all(struct table* windows) {
@@ -486,93 +506,137 @@ bool windows_window_destroy(struct table* windows, uint32_t wid, uint64_t sid) {
   return false;
 }
 
-void windows_update_notifications(struct table* windows) {
-  int window_count = 0;
-  uint32_t window_list[1024] = {};
-
-  for (int i = 0; i < windows->capacity && window_count < 1024; ++i) {
-    struct bucket *bucket = windows->buckets[i];
-    while (bucket) {
-      if (bucket->value) {
-        if (window_count >= 1024) break;
-        uint32_t wid = *(uint32_t *) bucket->key;
-        window_list[window_count++] = wid;
-      }
-      bucket = bucket->next;
-    }
+// Switching between two windows in the same app may only reorder the new
+// window. Subscribe to siblings without allocating inactive borders.
+static CFArrayRef copy_focus_candidates(struct table* windows) {
+  if (!g_settings.active_only || g_settings.paused || !windows->count) return NULL;
+  int owner = 0;
+  for (int i = 0; i < windows->capacity; ++i) {
+    if (!windows->buckets[i]) continue;
+    owner = window_owner_connection(*(uint32_t*)windows->buckets[i]->key);
+    break;
   }
+  if (!owner) return NULL;
+  int cid = SLSMainConnectionID();
+  CFArrayRef spaces = copy_visible_spaces(cid);
+  if (!spaces) return NULL;
+  uint64_t set = 0, clear = 0;
+  CFArrayRef siblings = SLSCopyWindowsWithOptionsAndTags(cid, owner, spaces, 0x2, &set, &clear);
+  CFRelease(spaces);
+  return siblings;
+}
 
-  for (int i = 0; i < g_window_pins.capacity && window_count < 1024; ++i) {
-    for (struct bucket* pin = g_window_pins.buckets[i]; pin && window_count < 1024; pin = pin->next) {
-      if (!table_find(windows, pin->key)) window_list[window_count++] = *(uint32_t*)pin->key;
-    }
+void windows_update_notifications(struct table* windows) {
+  // Each tracked, pinned or pending window contributes at most one ID.
+  size_t capacity = (size_t)windows->count + g_window_pins.count + g_pending_wid_count;
+  CFArrayRef siblings = copy_focus_candidates(windows);
+  if (siblings) capacity += CFArrayGetCount(siblings);
+  if (capacity > INT_MAX || capacity > SIZE_MAX / sizeof(uint32_t)) {
+    if (siblings) CFRelease(siblings);
+    return;
+  }
+  uint32_t local[64];
+  uint32_t* ids = capacity <= 64 ? local : malloc(capacity * sizeof(*ids));
+  if (!ids) {
+    if (siblings) CFRelease(siblings);
+    return;
+  }
+  int count = 0;
+  for (int i = 0; i < windows->capacity; ++i) {
+    for (struct bucket* b = windows->buckets[i]; b; b = b->next)
+      if (b->value) ids[count++] = *(uint32_t*)b->key;
+  }
+  for (int i = 0; i < g_window_pins.capacity; ++i) {
+    for (struct bucket* pin = g_window_pins.buckets[i]; pin; pin = pin->next)
+      if (!table_find(windows, pin->key)) ids[count++] = *(uint32_t*)pin->key;
   }
   int kept = 0;
   for (int i = 0; i < g_pending_wid_count; ++i) {
     uint32_t wid = g_pending_wids[i];
     if (window_is_valid(wid) && !table_find(windows, &wid)) {
       g_pending_wids[kept++] = wid;
-      if (window_count < 1024) {
-        window_list[window_count++] = wid;
-      }
+      if (!table_find(&g_window_pins, &wid)) ids[count++] = wid;
     }
   }
   g_pending_wid_count = kept;
-
   int cid = SLSMainConnectionID();
-  SLSRequestNotificationsForWindows(cid, window_list, window_count);
+  if (siblings) {
+    CFTypeRef query = SLSWindowQueryWindows(cid, siblings, 0);
+    CFTypeRef iter = query ? SLSWindowQueryResultCopyWindows(query) : NULL;
+    while (iter && (size_t)count < capacity && SLSWindowIteratorAdvance(iter)) {
+      uint32_t wid = SLSWindowIteratorGetWindowID(iter);
+      if (wid && !table_find(windows, &wid) && !table_find(&g_window_pins, &wid)
+          && !window_is_ignored(wid, g_pending_wids, kept) && window_suitable(iter))
+        ids[count++] = wid;
+    }
+    if (iter) CFRelease(iter);
+    if (query) CFRelease(query);
+    CFRelease(siblings);
+  }
+  SLSRequestNotificationsForWindows(cid, ids, count);
+  if (ids != local) free(ids);
+}
+
+// WindowServer publishes the front process, window order and Space separately.
+// A successful query with no eligible window can clear focus after settling.
+// Failed queries never establish that the previous window lost focus.
+static uint64_t focus_generation;
+static bool focus_retry_pending;
+
+static void refresh_focus(struct table* windows, unsigned attempt) {
+  static const int delays_ms[] = { 20, 70, 160 };
+  if (g_settings.paused || g_mission_control_active) return;
+  int cid = SLSMainConnectionID();
+  bool complete;
+  uint32_t wid = resolve_active_window(cid, &complete);
+  if (wid && !table_find(windows, &wid)) {
+    bool transient;
+    if (!create_window(windows, wid, window_space_id(cid, wid), &transient)) {
+      wid = 0;
+      complete = !transient;
+      if (complete) attempt = sizeof(delays_ms) / sizeof(*delays_ms);
+    }
+  }
+  if (!wid && attempt < sizeof(delays_ms) / sizeof(*delays_ms)) {
+    if (focus_retry_pending) return;
+    uint64_t generation = focus_generation;
+    focus_retry_pending = true;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[attempt] * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{
+      if (generation != focus_generation) return;
+      focus_retry_pending = false;
+      refresh_focus(windows, attempt + 1);
+    });
+    return;
+  }
+  if (!complete) return;
+  windows_cancel_focus_retry();
+  windows_window_focus(windows, wid);
+  if (g_settings.active_only) windows_remove_all_except(windows, wid);
+}
+
+void windows_cancel_focus_retry(void) {
+  ++focus_generation;
+  focus_retry_pending = false;
 }
 
 void windows_determine_and_focus_active_window(struct table* windows) {
-  int cid = SLSMainConnectionID();
-  uint32_t front_wid = windows_active_window_id(cid);
-
-  debug("Front window: %d\n", front_wid);
-  if (!windows_window_focus(windows, front_wid)) {
-    debug("Taking slow window focus path: %d\n", front_wid);
-    if (front_wid && windows_window_create(windows,
-                                           front_wid,
-                                           window_space_id(cid, front_wid))) {
-      windows_window_focus(windows, front_wid);
-    }
-  }
-  if (g_settings.active_only) windows_remove_all_except(windows, front_wid);
+  refresh_focus(windows, 0);
 }
 
 void windows_draw_borders_on_current_spaces(struct table* windows) {
+  if (g_settings.paused) return;
   debug("Space Change: Consistency check\n");
   int cid = SLSMainConnectionID();
 
   if (g_settings.active_only) {
     windows_determine_and_focus_active_window(windows);
+    windows_update_all(windows);
+    windows_update_notifications(windows);
     return;
   }
 
-  CFArrayRef displays = SLSCopyManagedDisplays(cid);
-  if (!displays) return;
-  CFIndex space_count = CFArrayGetCount(displays);
-  if (space_count <= 0) {
-    CFRelease(displays);
-    return;
-  }
-  uint64_t* space_list = calloc((size_t)space_count, sizeof(uint64_t));
-  if (!space_list) {
-    CFRelease(displays);
-    return;
-  }
-
-  for (CFIndex i = 0; i < space_count; i++) {
-    space_list[i] = SLSManagedDisplayGetCurrentSpace(cid,
-                                          CFArrayGetValueAtIndex(displays, i));
-  }
-
-  CFRelease(displays);
-
-  CFArrayRef space_list_ref = cfarray_of_cfnumbers(space_list,
-                                                   sizeof(uint64_t),
-                                                   space_count,
-                                                   kCFNumberSInt64Type);
-  free(space_list);
+  CFArrayRef space_list_ref = copy_visible_spaces(cid);
   if (!space_list_ref) return;
 
   uint64_t set_tags = 0;
@@ -655,6 +719,7 @@ void windows_cleanup_orphaned_borders(struct table* windows) {
 }
 
 void windows_add_existing_windows(struct table* windows) {
+  if (g_settings.paused) return;
   int cid = SLSMainConnectionID();
 
   if (g_settings.active_only) {
@@ -662,43 +727,11 @@ void windows_add_existing_windows(struct table* windows) {
     return;
   }
 
-  uint64_t* space_list = NULL;
-  CFIndex space_count = 0;
-
-  CFArrayRef display_spaces_ref = SLSCopyManagedDisplaySpaces(cid);
-  if (display_spaces_ref) {
-    CFIndex display_spaces_count = CFArrayGetCount(display_spaces_ref);
-    for (CFIndex i = 0; i < display_spaces_count; ++i) {
-      CFDictionaryRef display_ref
-                               = CFArrayGetValueAtIndex(display_spaces_ref, i);
-      CFArrayRef spaces_ref = CFDictionaryGetValue(display_ref,
-                                                   CFSTR("Spaces"));
-      CFIndex spaces_count = CFArrayGetCount(spaces_ref);
-
-      space_list = (uint64_t*)realloc(space_list,
-                                      sizeof(uint64_t)*(size_t)(space_count
-                                                                + spaces_count));
-
-      for (CFIndex j = 0; j < spaces_count; ++j) {
-        CFDictionaryRef space_ref = CFArrayGetValueAtIndex(spaces_ref, j);
-        CFNumberRef sid_ref = CFDictionaryGetValue(space_ref, CFSTR("id64"));
-        CFNumberGetValue(sid_ref,
-                         CFNumberGetType(sid_ref),
-                         space_list + space_count + j);
-      }
-      space_count += spaces_count;
-    }
-    CFRelease(display_spaces_ref);
-  }
-
+  CFArrayRef displays = SLSCopyManagedDisplaySpaces(cid);
+  CFArrayRef space_list_ref = copy_space_ids(displays);
+  if (displays) CFRelease(displays);
   uint64_t set_tags = 0;
   uint64_t clear_tags = 0;
-
-  CFArrayRef space_list_ref = cfarray_of_cfnumbers(space_list,
-                                                   sizeof(uint64_t),
-                                                   space_count,
-                                                   kCFNumberSInt64Type);
-
   if (space_list_ref) {
     CFArrayRef window_list_ref = SLSCopyWindowsWithOptionsAndTags(cid,
                                                                   0,
@@ -729,6 +762,5 @@ void windows_add_existing_windows(struct table* windows) {
     }
     CFRelease(space_list_ref);
   }
-  free(space_list);
   windows_determine_and_focus_active_window(windows);
 }

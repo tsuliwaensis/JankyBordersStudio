@@ -71,7 +71,9 @@ static CGImageRef layer_render(const struct layer_style* style, CGSize size, int
   bool gradient = style->color.stype == COLOR_STYLE_GRADIENT;
   float glow = style->color.glow ? style->glow_strength : 0.f;
   bool square = style->border_style == BORDER_STYLE_SQUARE;
-  bool uniform = style->border_style == BORDER_STYLE_ROUND_UNIFORM;
+  bool fill_square = square && style->border_gap == 0.f;
+  bool fill_uniform = style->border_style == BORDER_STYLE_ROUND_UNIFORM && style->border_gap == 0.f;
+  float radius = square ? 0.f : style->corner_radius;
 
   CGRect frame = { CGPointZero, size };
   CGRect path_rect = CGRectInset(frame, style->outer_offset, style->outer_offset);
@@ -98,56 +100,23 @@ static CGImageRef layer_render(const struct layer_style* style, CGSize size, int
     CGContextSetLineWidth(context, style->border_width);
     drawing_clip_between_rect_and_path(context, frame, inner_clip_path);
 
-    if (mask) {
-      if (square) {
-        drawing_draw_square_with_inset(context, path_rect, inset, NULL, 0.f);
-      } else {
-        if (uniform) {
-          drawing_draw_rounded_rect_with_inset(context,
-                                               path_rect,
-                                               style->corner_radius,
-                                               true,
-                                               NULL,
-                                               0.f                 );
-        }
-        drawing_draw_rounded_rect_with_inset(context,
-                                             path_rect,
-                                             style->corner_radius,
-                                             false,
-                                             NULL,
-                                             0.f                 );
-      }
-    } else if (gradient) {
+    drawing_prepare_gap(context, frame, &path_rect, &radius,
+                        style->border_gap, style->border_width, !mask && glow > 0.f);
+    if (gradient && !mask) {
       if (glow > 0.f) {
         float blur_radius = style->truly_square ? BORDER_TSMN : 10.0f;
-        drawing_draw_gradient_glow(context,
-                                   &style->color.gradient,
-                                   path_rect,
-                                   inset,
-                                   style->corner_radius,
-                                   blur_radius,
-                                   glow,
-                                   square                );
+        drawing_draw_gradient_glow(context, &style->color.gradient, path_rect, inset,
+                                   radius, blur_radius, glow, fill_square);
       }
     } else {
-      const uint32_t* colors = style->color.colors;
-      if (square) {
+      const uint32_t* colors = mask ? NULL : style->color.colors;
+      if (fill_square) {
         drawing_draw_square_with_inset(context, path_rect, inset, colors, glow);
       } else {
-        if (uniform) {
-          drawing_draw_rounded_rect_with_inset(context,
-                                               path_rect,
-                                               style->corner_radius,
-                                               true,
-                                               colors,
-                                               glow                );
+        if (fill_uniform) {
+          drawing_draw_rounded_rect_with_inset(context, path_rect, radius, true, colors, glow);
         }
-        drawing_draw_rounded_rect_with_inset(context,
-                                             path_rect,
-                                             style->corner_radius,
-                                             false,
-                                             colors,
-                                             glow                );
+        drawing_draw_rounded_rect_with_inset(context, path_rect, radius, false, colors, glow);
       }
     }
     CGContextRestoreGState(context);
@@ -211,6 +180,7 @@ static bool layer_style_equal(const struct layer_style* a, const struct layer_st
     return false;
 
   return a->border_width  == b->border_width
+      && a->border_gap    == b->border_gap
       && a->corner_radius == b->corner_radius
       && a->inner_radius  == b->inner_radius
       && a->outer_offset  == b->outer_offset

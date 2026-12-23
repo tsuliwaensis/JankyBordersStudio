@@ -254,6 +254,7 @@ static void schedule_launch_focus_retry(uint32_t generation, int attempt) {
 }
 
 static void front_app_handler(uint32_t event, void* data, size_t _, int cid) {
+  windows_cancel_focus_retry();
   mission_control_prune(cid);
   debug("Window Focus\n");
   uint32_t generation = ++g_front_app_generation;
@@ -271,6 +272,8 @@ static void front_app_handler(uint32_t event, void* data, size_t _, int cid) {
 static void space_handler() {
   // Open the transition window so border_update uses the long (anti-flicker)
   // debounce for the burst of events the space switch animation produces.
+  ++g_front_app_generation;
+  windows_cancel_focus_retry();
   border_space_change_begin();
 
   int cid = SLSMainConnectionID();
@@ -289,6 +292,7 @@ static void space_handler() {
 
   // Not all native-fullscreen windows have yet updated their space id...
   schedule_space_update(20000);
+  schedule_focus_update(100000);
 }
 
 void events_register(int cid) {

@@ -47,6 +47,8 @@ extern CGError SLSWindowSetShadowProperties(uint32_t wid, CFDictionaryRef proper
 extern CGError SLSGetWindowLevel(int cid, uint32_t wid, int64_t* level_out);
 extern int32_t SLSGetWindowSubLevel(int cid, uint32_t wid);
 extern CGError SLSMoveWindowsToManagedSpace(int cid, CFArrayRef window_list, uint64_t sid);
+extern void SLSAddWindowsToSpaces(int cid, CFArrayRef windows, CFArrayRef spaces) __attribute__((weak_import));
+extern void SLSRemoveWindowsFromSpaces(int cid, CFArrayRef windows, CFArrayRef spaces) __attribute__((weak_import));
 extern CGContextRef SLWindowContextCreate(int cid, uint32_t wid, CFDictionaryRef options);
 
 extern CGError SLSSetWindowLayerContext(int cid, uint32_t wid, void* context);

@@ -54,6 +54,7 @@ static void border_destroy_window(struct border* border) {
   for (int i = 0; i < border->num_pieces; ++i) {
     SLSReleaseWindow(border->cid, border->wids[i]);
   }
+  ++border->migration_generation;
   border->num_pieces = 0;
   drawing_nine_slice_release(&border->nine_slice);
   border->layer = NULL;
@@ -83,6 +84,10 @@ static bool border_check_too_small(struct border* border, CGRect window_frame) {
   return false;
 }
 
+static float border_outer_offset(const struct settings* settings) {
+  return settings->border_width + settings->border_gap + BORDER_PADDING;
+}
+
 static bool border_calculate_bounds(struct border* border, CGRect* frame, struct settings* settings) {
   CGRect window_frame;
   if (border->is_proxy) window_frame = border->target_bounds;
@@ -91,16 +96,39 @@ static bool border_calculate_bounds(struct border* border, CGRect* frame, struct
     return false;
   }
 
+  if (!valid_window_frame(window_frame)) {
+    border_hide(border);
+    return false;
+  }
   border->target_bounds = window_frame;
-  border->too_small = border_check_too_small(border, window_frame);
+  CGFloat clearance = settings->border_width + settings->border_gap;
+  // Only Automatic needs display lookups while moving. Inside is fixed,
+  // including while an animation proxy stands in for the real window.
+  border->auto_clearance = settings->position == POSITION_AUTO && !border->is_proxy ? clearance : 0;
+  unsigned edges = settings->position == POSITION_INSIDE ? INSET_ALL
+                 : border->auto_clearance ? window_inset_edges(window_frame, clearance) : 0;
+  if (edges != border->inset_edges) {
+    border->inset_edges = edges;
+    border->needs_redraw = true;
+    // An old inset can extend farther into a reused surface than the new ring.
+    border->interior_painted = true;
+  }
+  border->too_small = border_check_too_small(border, window_frame)
+                   || (edges && (window_frame.size.width <= 2 * clearance
+                                || window_frame.size.height <= 2 * clearance));
   if (border->too_small) {
     border_hide(border);
     return false;
   }
 
-  float border_offset = - settings->border_width - BORDER_PADDING;
+  float border_offset = -border_outer_offset(settings);
   *frame = CGRectInset(window_frame, border_offset, border_offset);
 
+  if (!valid_window_frame(*frame) || frame->size.width > INT_MAX / 2
+      || frame->size.height > INT_MAX / 2) {
+    border_hide(border);
+    return false;
+  }
   border->origin = frame->origin;
   frame->origin = CGPointZero;
 
@@ -135,7 +163,8 @@ static void border_clear_ring(CGContextRef context, CGRect frame, float thicknes
 static float border_clear_thickness(struct border* border, struct settings* settings) {
   // Stroke, padding, corner cutouts and the glow shadow all lie within this
   // distance of the frame edge.
-  return settings->border_width + BORDER_PADDING + border->inner_radius + 12.f;
+  return border_outer_offset(settings) + border->inner_radius + 12.f
+       + (border->inset_edges ? settings->border_width + settings->border_gap : 0);
 }
 
 static void border_clear(struct border* border, CGContextRef context, CGRect frame, struct settings* settings) {
@@ -239,10 +268,31 @@ static void border_draw_slow(struct border* border, CGContextRef context, CGRect
 
   CGRect path_rect = border->drawing_bounds;
   CGMutablePathRef inner_clip_path = CGPathCreateMutable();
-  bool square_thick_above = settings->border_style == BORDER_STYLE_SQUARE
+  bool uniform = settings->border_style == BORDER_STYLE_ROUND_UNIFORM;
+  float corner_radius = uniform ? 9.f : settings->border_style == BORDER_STYLE_SQUARE ? 0.f : border->radius;
+  bool fill_square = !border->inset_edges && settings->border_style == BORDER_STYLE_SQUARE && settings->border_gap == 0.f;
+  bool square_thick_above = fill_square
                             && settings->border_order == BORDER_ORDER_ABOVE
                             && settings->border_width >= BORDER_TSMW;
-  if (square_thick_above) {
+  if (border->inset_edges) {
+    path_rect = placed_stroke(path_rect, border->inset_edges, settings->border_width, settings->border_gap);
+    corner_radius = fmaxf(0, corner_radius - settings->border_gap - settings->border_width / 2);
+    float inner = fmaxf(0, corner_radius - settings->border_width / 2);
+    CGRect hole = CGRectInset(path_rect, settings->border_width / 2, settings->border_width / 2);
+    // Keep the transparent space between inset strokes and window edges
+    // free of glow. Exterior edges retain their usual outward shadow.
+    if (solid_glow > 0 && settings->border_gap > 0) {
+      CGRect limit = frame;
+      CGFloat bound = border->drawing_bounds.origin.x + settings->border_gap;
+      if (border->inset_edges & INSET_LEFT) { limit.origin.x += bound; limit.size.width -= bound; }
+      if (border->inset_edges & INSET_RIGHT) limit.size.width -= bound;
+      if (border->inset_edges & INSET_BOTTOM) { limit.origin.y += bound; limit.size.height -= bound; }
+      if (border->inset_edges & INSET_TOP) limit.size.height -= bound;
+      CGContextClipToRect(context, limit);
+    }
+    if (inner) CGPathAddRoundedRect(inner_clip_path, NULL, hole, inner, inner);
+    else CGPathAddRect(inner_clip_path, NULL, hole);
+  } else if (square_thick_above) {
     // Inset the frame to overlap the rounding of macOS windows to create a
     // truly square border
     path_rect = CGRectInset(border->drawing_bounds,
@@ -259,21 +309,21 @@ static void border_draw_slow(struct border* border, CGContextRef context, CGRect
   }
   drawing_clip_between_rect_and_path(context, frame, inner_clip_path);
 
-  bool square = settings->border_style == BORDER_STYLE_SQUARE;
   float inset = -settings->border_width / 2.f;
-  float corner_radius = settings->border_style == BORDER_STYLE_ROUND_UNIFORM
-                        ? 9.0f
-                        : border->radius;
+  if (!border->inset_edges)
+    drawing_prepare_gap(context, frame, &path_rect, &corner_radius,
+                        settings->border_gap, settings->border_width, solid_glow > 0.f);
+  bool fill_uniform = uniform && !border->inset_edges && settings->border_gap == 0.f;
 
   if (color_style.stype == COLOR_STYLE_SOLID) {
-    if (square) {
+    if (fill_square) {
       drawing_draw_square_with_inset(context,
                                      path_rect,
                                      inset,
                                      color_style.colors,
                                      solid_glow        );
     } else {
-      if (settings->border_style == BORDER_STYLE_ROUND_UNIFORM) {
+      if (fill_uniform) {
         drawing_draw_rounded_rect_with_inset(context,
                                              path_rect,
                                              corner_radius,
@@ -298,26 +348,19 @@ static void border_draw_slow(struct border* border, CGContextRef context, CGRect
                                  corner_radius,
                                  blur_radius,
                                  glow,
-                                 square               );
+                                 fill_square          );
     }
 
-    if (settings->border_style == BORDER_STYLE_ROUND_UNIFORM) {
-      uint32_t fill_colors[BORDER_SIDE_COUNT] = {
-        color_style.gradient.color1,
-        color_style.gradient.color1,
-        color_style.gradient.color2,
-        color_style.gradient.color2,
-      };
-      drawing_draw_rounded_rect_with_inset(context,
-                                           path_rect,
-                                           corner_radius,
-                                           true,
-                                           fill_colors,
-                                           0.f            );
+    if (fill_uniform) {
+      CGContextSaveGState(context);
+      drawing_add_rounded_rect(context, path_rect, corner_radius);
+      CGContextClip(context);
+      CGContextDrawLinearGradient(context, gradient, gradient_dir[0], gradient_dir[1], 0);
+      CGContextRestoreGState(context);
     }
 
     CGContextSaveGState(context);
-    if (square) {
+    if (fill_square) {
       drawing_draw_square_gradient_with_inset(context,
                                               gradient,
                                               gradient_dir,
@@ -334,7 +377,7 @@ static void border_draw_slow(struct border* border, CGContextRef context, CGRect
   }
   if (gradient) CGGradientRelease(gradient);
 
-  if (settings->show_background && settings->border_order != BORDER_ORDER_ABOVE) {
+  if (!border->inset_edges && settings->show_background && settings->border_order != BORDER_ORDER_ABOVE) {
     CGContextRestoreGState(context);
     CGContextSaveGState(context);
     color_style = settings->background;
@@ -352,7 +395,7 @@ static void border_draw_slow(struct border* border, CGContextRef context, CGRect
 }
 
 static bool border_nine_slice_style(struct border* border, struct settings* settings, struct nine_slice* ns) {
-  if (settings->show_background || border->fade_timer) return false;
+  if (border->inset_edges || settings->show_background || border->fade_timer) return false;
   if (settings->border_style != BORDER_STYLE_ROUND
       && settings->border_style != BORDER_STYLE_ROUND_UNIFORM) return false;
 
@@ -367,7 +410,8 @@ static bool border_nine_slice_style(struct border* border, struct settings* sett
 
   ns->color = color_style.colors[0];
   ns->border_width = settings->border_width;
-  ns->outer_offset = settings->border_width + BORDER_PADDING;
+  ns->border_gap = settings->border_gap;
+  ns->outer_offset = border_outer_offset(settings);
   ns->uniform = settings->border_style == BORDER_STYLE_ROUND_UNIFORM;
   ns->corner_radius = ns->uniform ? 9.f : border->radius;
   ns->inner_radius = border->inner_radius;
@@ -420,20 +464,19 @@ static void border_draw_content(struct border* border, CGContextRef context, CGR
 }
 
 // Splits the (origin zero) border frame into the pieces that actually need
-// pixels. Everything drawn lies outside the target window's rounded outline,
-// so only a ring of thickness `offset + corner radius` has to be backed.
+// pixels. Reserve room for strokes on the inside of the window.
 static int border_layout_pieces(struct border* border, CGRect frame, struct settings* settings, CGRect pieces[BORDER_MAX_PIECES]) {
-  float offset = settings->border_width + BORDER_PADDING;
+  float offset = border_outer_offset(settings);
   float inward = fmaxf(fmaxf(border->radius, border->inner_radius),
                        fmaxf(9.f, BORDER_TSMN                    )) + 2.f;
-  float t = ceilf(offset + inward);
+  float t = ceilf(offset + inward + (border->inset_edges ? settings->border_width + settings->border_gap : 0));
   float w = frame.size.width;
   float h = frame.size.height;
 
   // Fractional frame sizes (e.g. width=13.3) would put the pieces on a
   // different pixel grid than the full window: keep a single window there.
   if (border->is_proxy
-      || settings->show_background
+      || (settings->show_background && !border->inset_edges)
       || w != floorf(w)
       || h != floorf(h)
       || w <= 2.f * t
@@ -497,13 +540,15 @@ static struct layer_style border_layer_style(struct border* border, struct setti
   style.show_background = settings->show_background
                           && settings->border_order != BORDER_ORDER_ABOVE;
   style.border_width = settings->border_width;
-  style.outer_offset = settings->border_width + BORDER_PADDING;
+  style.border_gap = settings->border_gap;
+  style.outer_offset = border_outer_offset(settings);
   style.inner_radius = border->inner_radius;
   style.border_style = settings->border_style;
   style.corner_radius = settings->border_style == BORDER_STYLE_ROUND_UNIFORM
                         ? 9.f
                         : border->radius;
   style.truly_square = settings->border_style == BORDER_STYLE_SQUARE
+                       && settings->border_gap == 0.f
                        && settings->border_order == BORDER_ORDER_ABOVE
                        && settings->border_width >= BORDER_TSMW;
   return style;
@@ -519,6 +564,99 @@ static bool border_layer_draw(struct border* border, CGRect frame, struct settin
   return true;
 }
 
+// A managed move can leave overlays on the desktop when their target enters
+// native fullscreen. Only repair a confirmed mismatch on our own overlay.
+// Never drop its old membership until WindowServer reports the new one.
+static bool overlay_on_space(int cid, uint32_t wid, uint64_t sid, bool repair) {
+  CFArrayRef window = cfarray_of_cfnumbers(&wid, sizeof(wid), 1, kCFNumberSInt32Type);
+  if (!window) return false;
+  CFArrayRef spaces = SLSCopySpacesForWindows(cid, 0x7, window);
+  bool matched = false;
+  for (int pass = 0; pass < 2; ++pass) {
+    if (!spaces || CFGetTypeID(spaces) != CFArrayGetTypeID()) break;
+    CFIndex count = CFArrayGetCount(spaces);
+    if (!count) break;
+    CFIndex destination = kCFNotFound;
+    for (CFIndex i = 0; i < count; ++i) {
+      uint64_t member = space_number(CFArrayGetValueAtIndex(spaces, i));
+      if (!member) goto done;
+      if (member == sid) {
+        if (destination != kCFNotFound) goto done;
+        destination = i;
+      }
+    }
+    if (destination != kCFNotFound) {
+      if (count == 1) {
+        matched = true;
+      } else if (repair) {
+        CFMutableArrayRef old = CFArrayCreateMutableCopy(NULL, 0, spaces);
+        if (old) {
+          CFArrayRemoveValueAtIndex(old, destination);
+          SLSRemoveWindowsFromSpaces(cid, window, old);
+          CFRelease(old);
+        }
+      }
+      break;
+    }
+    if (!repair || pass) break;
+    CFArrayRef target = cfarray_of_cfnumbers(&sid, sizeof(sid), 1, kCFNumberSInt64Type);
+    if (!target) break;
+    SLSAddWindowsToSpaces(cid, window, target);
+    CFRelease(target);
+    CFRelease(spaces);
+    spaces = SLSCopySpacesForWindows(cid, 0x7, window);
+  }
+done:
+  if (spaces) CFRelease(spaces);
+  CFRelease(window);
+  return matched;
+}
+
+// A submitted Space move can report failure even after succeeding. Check
+// each overlay directly, without the active-display fallback used for targets.
+static void verify_space(struct border* border, unsigned attempt, uint64_t generation) {
+  static const int delays_ms[] = { 100, 200, 300, 400 };
+  border_retain(border);
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, delays_ms[attempt] * NSEC_PER_MSEC),
+                 dispatch_get_main_queue(), ^{
+    pthread_mutex_lock(&border->mutex);
+    if (!border->is_destroyed && generation == border->migration_generation
+        && !border->sticky && border->num_pieces && !g_mission_control_active) {
+      uint64_t sid = window_direct_space_id(border->cid, border->target_wid);
+      uint32_t missing[BORDER_MAX_PIECES];
+      int count = 0;
+      if (sid) {
+        bool repair = border->applied_sid == sid
+                      && SLSAddWindowsToSpaces && SLSRemoveWindowsFromSpaces;
+        for (int i = 0; i < border->num_pieces; ++i) {
+          if (!overlay_on_space(border->cid, border->wids[i], sid, repair))
+            missing[count++] = border->wids[i];
+        }
+        if (sid != border->sid) {
+          border->sid = sid;
+          border->stale_props = true;
+          border_update(border, false);
+        }
+        if (count && !repair) windows_send_to_space(border->cid, missing, count, sid);
+        border->applied_sid = sid;
+      }
+      if (!sid || count) {
+        if (attempt + 1 < sizeof(delays_ms) / sizeof(*delays_ms))
+          verify_space(border, attempt + 1, generation);
+        else border->applied_sid = 0;
+      }
+    }
+    pthread_mutex_unlock(&border->mutex);
+    border_release(border);
+  });
+}
+
+static void schedule_space_check(struct border* border) {
+  ++border->migration_generation;
+  if (!border->sticky && !border->is_proxy && border->num_pieces)
+    verify_space(border, 0, border->migration_generation);
+}
+
 void border_create_window(struct border* border, CGRect frame, bool unmanaged, bool hidpi) {
   pthread_mutex_lock(&border->mutex);
   int cid = border->cid;
@@ -526,7 +664,7 @@ void border_create_window(struct border* border, CGRect frame, bool unmanaged, b
   border->use_layer = false;
   border->layer = NULL;
 
-  if (settings_layer_allowed(border_get_settings(border))
+  if (!border->inset_edges && settings_layer_allowed(border_get_settings(border))
       && !border->layer_failed
       && !unmanaged
       && !border->is_proxy) {
@@ -565,11 +703,17 @@ void border_create_window(struct border* border, CGRect frame, bool unmanaged, b
   if (windows_send_to_space(cid, border->wids, border->num_pieces, border->sid)) {
     border->applied_sid = border->sid;
   }
+  schedule_space_check(border);
   pthread_mutex_unlock(&border->mutex);
 }
 
 void border_update_internal(struct border* border, struct settings* settings) {
   if (border->is_destroyed) return;
+  if (settings->paused) {
+    border_hide(border);
+    if (border->proxy) border_hide(border->proxy);
+    return;
+  }
   if (border->external_proxy_wid) {
     border->stale_props = true;
     return;
@@ -599,6 +743,10 @@ void border_update_internal(struct border* border, struct settings* settings) {
     border->applied_sticky = false;
     border->applied_sid = 0;
   }
+  bool check_space = refetch_props && border->num_pieces &&
+      (border->applied_sid != border->sid ||
+       dispatch_time(DISPATCH_TIME_NOW, 0) < g_space_change_deadline);
+  if (check_space) schedule_space_check(border);
   if (!border->sticky && !is_space_visible(cid, border->sid)) return;
 
   bool shown = false;
@@ -620,7 +768,8 @@ void border_update_internal(struct border* border, struct settings* settings) {
   int sub_level = border->sub_level;
 
   // Ordering above a parent places the border above its entire sheet group.
-  int order = border->has_visible_sheet ? BORDER_ORDER_BELOW : settings->border_order;
+  int order = border->has_visible_sheet ? BORDER_ORDER_BELOW :
+              border->inset_edges ? BORDER_ORDER_ABOVE : settings->border_order;
   bool pin_above = order == BORDER_ORDER_ABOVE
                    && border->focused
                    && !border->is_proxy;
@@ -628,7 +777,7 @@ void border_update_internal(struct border* border, struct settings* settings) {
   // Switch renderers when the settings no longer (or now again) allow layer
   // windows, e.g. after the inactive color became visible at runtime
   if (border->num_pieces && !border->is_proxy) {
-    bool want_layer = settings_layer_allowed(settings) && !border->layer_failed;
+    bool want_layer = !border->inset_edges && settings_layer_allowed(settings) && !border->layer_failed;
     if (want_layer != border->use_layer) border_destroy_window(border);
   }
 
@@ -645,6 +794,7 @@ void border_update_internal(struct border* border, struct settings* settings) {
                          settings->hidpi  );
     if (!border->num_pieces) return;
   } else if (!border->sticky && border->sid && border->applied_sid != border->sid) {
+    if (!check_space) schedule_space_check(border);
     if (windows_send_to_space(cid, border->wids, border->num_pieces, border->sid)) {
       border->applied_sid = border->sid;
     }
@@ -756,7 +906,6 @@ void border_init(struct border* border, int cid) {
   pthread_mutexattr_settype(&mattr, PTHREAD_MUTEX_RECURSIVE);
   pthread_mutex_init(&border->mutex, &mattr);
   pthread_mutexattr_destroy(&mattr);
-  animation_init(&border->animation);
   border->stale_props = true;
   if (cid) border->cid = cid;
   else border->cid = SLSMainConnectionID();
@@ -764,6 +913,7 @@ void border_init(struct border* border, int cid) {
 
 struct border* border_create() {
   struct border* border = malloc(sizeof(struct border));
+  if (!border) return NULL;
   int cid = 0;
   SLSNewConnection(0, &cid);
   border_init(border, cid);
@@ -812,7 +962,7 @@ static void border_fade_step(struct border* border) {
   if (border->num_pieces
       && !border->too_small
       && !border->external_proxy_wid
-      && !g_mission_control_active  ) {
+      && !settings->paused && !g_mission_control_active  ) {
     if (border->use_layer) {
       if (!border_layer_draw(border, border->frame, settings)) {
         border_destroy_window(border);
@@ -855,6 +1005,23 @@ void border_set_focused(struct border* border, bool focused) {
   border_update(border, true);
 }
 
+// The display-link callback can still be using the proxy window and its
+// borrowed connection. Stop admission and drain callbacks before either goes.
+static void border_finish_destroy(struct border* border) {
+  pthread_mutex_lock(&border->mutex);
+  if (border->is_proxy && !animation_destroy(&border->animation)) {
+    pthread_mutex_unlock(&border->mutex);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 100 * NSEC_PER_MSEC),
+                   dispatch_get_main_queue(), ^{ border_finish_destroy(border); });
+    return;
+  }
+  border_destroy_window(border);
+  if (!border->is_proxy && border->cid != SLSMainConnectionID())
+    SLSReleaseConnection(border->cid);
+  pthread_mutex_unlock(&border->mutex);
+  border_release(border);
+}
+
 void border_destroy(struct border* border) {
   if (!border) return;
   pthread_mutex_lock(&border->mutex);
@@ -863,23 +1030,16 @@ void border_destroy(struct border* border) {
     return;
   }
   border->is_destroyed = true;
+  border_fade_stop(border);
+  if (border->is_proxy) animation_stop(&border->animation);
+  if (border->proxy) {
+    border_destroy(border->proxy);
+    border->proxy = NULL;
+  }
   pthread_mutex_unlock(&border->mutex);
 
   border_hide(border);
-  dispatch_async(dispatch_get_main_queue(), ^{
-    pthread_mutex_lock(&border->mutex);
-    border_fade_stop(border);
-    border_destroy_window(border);
-    if (border->proxy) {
-      border_destroy(border->proxy);
-      border->proxy = NULL;
-    }
-    animation_stop(&border->animation);
-    if (!border->is_proxy && border->cid != SLSMainConnectionID())
-      SLSReleaseConnection(border->cid);
-    pthread_mutex_unlock(&border->mutex);
-    border_release(border);
-  });
+  dispatch_async(dispatch_get_main_queue(), ^{ border_finish_destroy(border); });
 }
 
 void border_move(struct border* border) {
@@ -890,7 +1050,6 @@ void border_move(struct border* border) {
   }
   pthread_mutex_unlock(&border->mutex);
 
-  float border_width = border_get_settings(border)->border_width;
   border_retain(border);
   dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_HIGH, 0), ^{
     pthread_mutex_lock(&border->mutex);
@@ -905,12 +1064,20 @@ void border_move(struct border* border) {
       border_release(border);
       return;
     }
-    CGPoint origin = { .x = window_frame.origin.x
-                            - border_width
-                            - BORDER_PADDING,
-                       .y = window_frame.origin.y
-                            - border_width
-                            - BORDER_PADDING          };
+    if (!valid_window_frame(window_frame)
+        || ((border->auto_clearance || border->inset_edges)
+            && !CGSizeEqualToSize(window_frame.size, border->target_bounds.size))
+        || (border->auto_clearance
+            && window_inset_edges(window_frame, border->auto_clearance) != border->inset_edges)) {
+      pthread_mutex_unlock(&border->mutex);
+      border_update(border, false);
+      border_release(border);
+      return;
+    }
+    // Use the current layout even if a gap or width update arrived while
+    // this asynchronous move was waiting for the border lock.
+    CGPoint origin = CGPointMake(window_frame.origin.x - border->drawing_bounds.origin.x,
+                                 window_frame.origin.y - border->drawing_bounds.origin.y);
 
     if (border->num_pieces) {
       CFTypeRef transaction = SLSTransactionCreate(border->cid);
@@ -996,7 +1163,7 @@ void border_unhide(struct border* border) {
   struct settings* settings = border_get_settings(border);
   if (border->is_destroyed
       || border->too_small
-      || g_mission_control_active
+      || settings->paused || g_mission_control_active
       || border->external_proxy_wid
       || (border->use_layer && border->has_visible_sheet)
       || (!border->sticky && !is_space_visible(border->cid, border->sid))
@@ -1017,7 +1184,8 @@ void border_unhide(struct border* border) {
 
   CFTypeRef transaction = SLSTransactionCreate(border->cid);
   if (transaction) {
-    int order = border->has_visible_sheet ? BORDER_ORDER_BELOW : settings->border_order;
+    int order = border->has_visible_sheet ? BORDER_ORDER_BELOW :
+              border->inset_edges ? BORDER_ORDER_ABOVE : settings->border_order;
     for (int i = 0; i < border->num_pieces; ++i)
       SLSTransactionOrderWindow(transaction, border->wids[i], order, border->target_wid);
     SLSTransactionCommit(transaction, 0);

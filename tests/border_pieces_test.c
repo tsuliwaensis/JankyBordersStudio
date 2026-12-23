@@ -58,11 +58,13 @@ static void check_case(struct settings* settings, CGSize window, float radius, f
   border.is_proxy = proxy;
 
   // Mirrors border_calculate_bounds
-  float offset = settings->border_width + BORDER_PADDING;
+  float offset = settings->border_width + settings->border_gap + BORDER_PADDING;
   CGRect frame = { CGPointZero, { window.width + 2.f * offset,
                                   window.height + 2.f * offset } };
   border.drawing_bounds = (CGRect){ { offset, offset }, window };
   border.focused = true;
+  if (settings->position == POSITION_AUTO) border.inset_edges = INSET_LEFT | INSET_TOP;
+  if (settings->position == POSITION_INSIDE) border.inset_edges = INSET_ALL;
 
   CGRect pieces[BORDER_MAX_PIECES];
   int count = border_layout_pieces(&border, frame, settings, pieces);
@@ -76,10 +78,10 @@ static void check_case(struct settings* settings, CGSize window, float radius, f
   uint8_t* covered = calloc(fw * fh, 1);
   char desc[256];
   snprintf(desc, sizeof(desc),
-           "style=%c order=%d color=%d width=%.2f radius=%.0f "
+           "style=%c order=%d color=%d width=%.2f gap=%.2f radius=%.0f "
            "window=%.0fx%.0f scale=%.0f proxy=%d bg=%d",
            settings->border_style, settings->border_order,
-           settings->active_window.stype, settings->border_width, radius,
+           settings->active_window.stype, settings->border_width, settings->border_gap, radius,
            window.width, window.height, scale, proxy,
            settings->show_background);
 
@@ -93,6 +95,21 @@ static void check_case(struct settings* settings, CGSize window, float radius, f
   if ((proxy || settings->show_background || !integral) && count != 1) {
     printf("FAIL [%s]: expected a single full window\n", desc);
     failed = true;
+  }
+
+  // In the gap cases all four sides are opaque. Check the intended edge
+  // profile independently of the strip versus full-frame comparison.
+  if (settings->border_gap > 0.f && settings->position == POSITION_OUTSIDE) {
+    size_t first = BORDER_PADDING * scale;
+    size_t last = first + settings->border_width * scale;
+    for (size_t x = first; x < (size_t)(offset * scale); ++x) {
+      unsigned alpha = full_pixels[(fh / 2) * fw + x] >> 24;
+      if ((x < last && alpha < 250) || (x >= last && alpha != 0)) {
+        printf("FAIL [%s]: left edge alpha at %zu = %u\n", desc, x, alpha);
+        failed = true;
+        break;
+      }
+    }
   }
 
   for (int i = 0; i < count && !failed; i++) {
@@ -186,7 +203,90 @@ static void check_native_square_corner(void) {
   }
 }
 
+// Comparing full frames with strips alone cannot detect an incorrect common
+// color. Sample the corner fill against the same gradient on a blank surface.
+static void check_corner_gradient(int direction, int scale, bool translucent, bool glow) {
+  struct settings settings = { .border_width = 4, .border_style = BORDER_STYLE_ROUND_UNIFORM,
+    .active_window = { .stype = COLOR_STYLE_GRADIENT, .glow = glow,
+      .gradient = { direction, translucent ? 0x80ff0000 : 0xffff0000, 0xff0000ff } } };
+  struct border border = { .focused = true, .radius = 24, .inner_radius = 25,
+                           .drawing_bounds = CGRectMake(12, 12, 200, 200) };
+  CGRect frame = CGRectMake(0, 0, 224, 224);
+  CGContextRef actual = bitmap_create(224, 224, scale);
+  CGContextRef expected = bitmap_create(224, 224, scale);
+  border_draw_piece(&border, actual, frame, frame, &settings);
+  CGPoint points[2];
+  CGGradientRef gradient = drawing_create_gradient(&settings.active_window.gradient,
+      CGAffineTransformMakeScale(224, 224), points);
+  CGContextDrawLinearGradient(expected, gradient, points[0], points[1], 0);
+  CGContextFlush(expected);
+  const uint32_t *a = CGBitmapContextGetData(actual), *e = CGBitmapContextGetData(expected);
+  int worst = 0;
+  for (int i = 0; i < 4; ++i) {
+    int x = (i & 1) ? 224 * scale - 1 - 18 * scale : 18 * scale;
+    int y = (i & 2) ? 224 * scale - 1 - 18 * scale : 18 * scale;
+    size_t index = y * 224 * scale + x;
+    int diff = channel_diff(a[index], e[index]);
+    if (diff > worst) worst = diff;
+  }
+  ++g_cases;
+  if (worst > CHANNEL_TOLERANCE) {
+    ++g_failures;
+    printf("FAIL corner gradient direction=%d scale=%d translucent=%d glow=%d diff=%d\n",
+           direction, scale, translucent, glow, worst);
+  }
+  CGGradientRelease(gradient);
+  CGContextRelease(actual);
+  CGContextRelease(expected);
+}
+
+static void check_placement(unsigned edges, int scale, float gap, char style) {
+  struct settings settings = { .border_style = style, .border_width = 6, .border_gap = gap,
+    .position = edges == INSET_ALL ? POSITION_INSIDE : POSITION_AUTO, .border_order = BORDER_ORDER_BELOW, .show_background = true,
+    .background = { .stype = COLOR_STYLE_SOLID, .color = 0xffff0000 },
+    .active_window = { .stype = COLOR_STYLE_SOLID, .colors = { ~0u, ~0u, ~0u, ~0u } } };
+  settings.active_window.glow = edges == 15 && gap > 0;
+  int offset = 14 + gap, n = 160 + 2 * offset;
+  struct border border = { .focused = true, .radius = 16, .inner_radius = 17,
+    .inset_edges = edges,
+    .drawing_bounds = CGRectMake(offset, offset, 160, 160) };
+  CGRect frame = CGRectMake(0, 0, n, n);
+  CGContextRef full = bitmap_create(n, n, scale);
+  border_draw_piece(&border, full, frame, frame, &settings);
+  const uint32_t* pixels = CGBitmapContextGetData(full);
+  int size = n * scale;
+  int failures = 0;
+  for (unsigned side = 1; side <= INSET_BOTTOM; side <<= 1) {
+    int start = ((edges & side) ? offset + gap : offset - gap - 6) * scale;
+    for (int i = 0; i < size/2; ++i) {
+      int coord = side == INSET_RIGHT || side == INSET_BOTTOM ? size-1-i : i;
+      int index = side <= INSET_RIGHT ? size/2 * size + coord : coord * size + size/2;
+      bool stroke = i >= start && i < start + 6 * scale;
+      if (pixels[index] >> 24 != (stroke ? 255 : 0)) ++failures;
+    }
+  }
+  ++g_cases;
+  if (failures) {
+    ++g_failures;
+    printf("FAIL placement edges=%u scale=%d gap=%g style=%c bad=%d\n", edges, scale, gap, style, failures);
+  }
+  CGContextRelease(full);
+}
+
 int main(void) {
+  for (int scale = 1; scale <= 2; ++scale) {
+    for (int i = 0; i < 2; ++i) {
+      int direction = i ? TL_TO_BR : TR_TO_BL;
+      check_corner_gradient(direction, scale, false, false);
+      check_corner_gradient(direction, scale, true, false);
+      check_corner_gradient(direction, scale, false, true);
+    }
+    for (unsigned edges = 1; edges <= 15; ++edges) {
+      check_placement(edges, scale, 0, BORDER_STYLE_SQUARE);
+      check_placement(edges, scale, 3, BORDER_STYLE_ROUND);
+      check_placement(edges, scale, 3, BORDER_STYLE_ROUND_UNIFORM);
+    }
+  }
   check_native_square_corner();
   struct color_style colors[] = {
     { .stype = COLOR_STYLE_SOLID, .colors = { 0xff76f78e, 0xff76f78e, 0xff76f78e, 0xff76f78e } },
@@ -230,6 +330,37 @@ int main(void) {
   special.active_window = colors[2];
   special.active_window.glow = true;
   check_case(&special, (CGSize){ 480, 320 }, 16, 2, false);
+
+  // Exercise cached and uncached paths, square outlines, glow, and
+  // backgrounds with both integral and fractional outward spacing.
+  struct color_style spaced_colors[] = { colors[0], colors[1], colors[2], special.active_window,
+    { .stype = COLOR_STYLE_SOLID, .colors = { 0xffaa2233, 0xff00aabb, 0xffaabbcc, 0xff555588 } } };
+  for (int c = 0; c < sizeof(spaced_colors) / sizeof(*spaced_colors); ++c)
+  for (int s = 0; s < sizeof(styles) / sizeof(*styles); ++s)
+  for (int sc = 0; sc < 2; ++sc) {
+    struct settings spaced = { .border_style = styles[s], .border_width = 6.f,
+                               .border_gap = 3.f, .border_order = BORDER_ORDER_ABOVE,
+                               .active_window = spaced_colors[c] };
+    check_case(&spaced, (CGSize){ 240, 130 }, 16.f, scales[sc], false);
+    spaced.position = POSITION_AUTO;
+    check_case(&spaced, (CGSize){ 240, 130 }, 16.f, scales[sc], false);
+    spaced.position = POSITION_INSIDE;
+    spaced.border_order = BORDER_ORDER_BELOW;
+    check_case(&spaced, (CGSize){ 240, 130 }, 16.f, scales[sc], false);
+    spaced.border_gap = 0.f;
+    check_case(&spaced, (CGSize){ 240, 130 }, 16.f, scales[sc], false);
+    spaced.border_gap = 3.f;
+    spaced.border_order = BORDER_ORDER_ABOVE;
+    spaced.position = POSITION_OUTSIDE;
+    spaced.border_width = 60.f;
+    check_case(&spaced, (CGSize){ 240, 130 }, 0.f, scales[sc], false);
+    spaced.border_width = 4.f;
+    spaced.border_gap = 2.5f;
+    spaced.border_order = BORDER_ORDER_BELOW;
+    spaced.show_background = true;
+    spaced.background = colors[0];
+    check_case(&spaced, (CGSize){ 240, 130 }, 9.f, scales[sc], false);
+  }
 
   // Configurations that have to stay a single full window
   struct settings settings = { 0 };

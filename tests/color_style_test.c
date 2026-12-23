@@ -148,13 +148,108 @@ static void test_mach_payload(void) {
   assert(!mach_message_has_payload(&message, sizeof(message)));
 }
 
+static void test_gap(void) {
+  struct settings defaults = {0}, settings = defaults;
+  char* positive = "gap=3.25";
+  assert(parse_settings(&settings, 1, &positive) == BORDER_UPDATE_MASK_ALL);
+  assert_close(settings.border_gap, 3.25f);
+  assert(settings_delta(&defaults, &settings, false) == BORDER_UPDATE_MASK_ALL);
+  char* invalid[] = { "gap=", "gap=NaN", "gap=inf", "gap=5pt", "gap=1e100" };
+  assert(!parse_settings(&settings, 5, invalid));
+  assert_close(settings.border_gap, 3.25f);
+
+  struct pinned_settings pin = {0};
+  parse_pinned_field(&pin, "gap=0");
+  assert_close(resolve_pin(&settings, &pin).border_gap, 0.f);
+  parse_pinned_field(&pin, "gap=2.5");
+  char* negative = "gap=-2";
+  assert(parse_settings(&settings, 1, &negative) == BORDER_UPDATE_MASK_ALL);
+  assert_close(settings.border_gap, 0.f);
+  assert_close(resolve_pin(&settings, &pin).border_gap, 2.5f);
+  assert(!settings_delta(&defaults, &settings, false));
+}
+
+static void test_commands(void) {
+  struct settings settings = { .border_width = 7, .border_style = BORDER_STYLE_SQUARE };
+  char* malformed[] = { "width=5pt", "width=nan", "width=-2", "width=0", "style=bogus",
+    "order=apple", "fade_duration=200ms", "apply-to=0", "apply-to=oops", "apply-to=-1",
+    "apply-to=4294967296", "reset-override=1x", "owner-pid=200", "owner-pid=0",
+    "active_color=0x123456789", "inactive_color=0x1,0x2,0x3,0x4,", "position=center" };
+  for (size_t i = 0; i < sizeof(malformed)/sizeof(*malformed); ++i) {
+    char* args[] = { "blacklist=Test", "width=11", malformed[i] };
+    assert(!parse_settings(&settings, 3, args));
+    assert(!filter_revision && !g_blacklist.count && settings.border_width == 7);
+    assert(!parse_settings(&settings, 1, &malformed[i]));
+  }
+  char* invalid[] = {"apply-to=1", "reset-override=1", "owner-pid=-1", "owner-pid=0",
+    "owner-pid=12abc", "owner-pid=2147483648", "active_only=on", "whitelist=A"};
+  for (size_t i = 0; i < sizeof(invalid)/sizeof(*invalid); ++i) {
+    char* args[] = {"apply-to=1", "width=5", invalid[i]};
+    assert(!parse_settings(&settings, 3, args));
+    assert(settings.border_width == 7 && !g_whitelist.count);
+  }
+  char* valid[] = {"order=a", "gap=0", "owner-pid=123", "apply-to=7"};
+  assert(parse_settings(&settings, 4, valid));
+  assert(settings.owner_pid == 123 && settings.apply_to == 7 && settings.border_order == BORDER_ORDER_ABOVE);
+  char* pause[] = {"position=auto", "style=none"};
+  assert(parse_settings(&settings, 2, pause));
+  assert(settings.paused && settings.position == POSITION_AUTO && settings.border_style == BORDER_STYLE_SQUARE);
+  struct pinned_settings pin = {0};
+  parse_pinned_field(&pin, "style=u");
+  assert(resolve_pin(&settings, &pin).paused);
+  char* resume[] = {"style=s", "order=b", "position=default"};
+  assert(parse_settings(&settings, 3, resume));
+  assert(!settings.paused && settings.position == POSITION_OUTSIDE && settings.border_order == BORDER_ORDER_BELOW);
+  assert(resolve_pin(&settings, &pin).border_style == BORDER_STYLE_ROUND_UNIFORM);
+  char* inside[] = {"position=inside", "renderer=layer", "background_color=0xff123456",
+                    "inactive_color=0x00000000", "gap=3"};
+  assert(parse_settings(&settings, 5, inside));
+  assert(settings.position == POSITION_INSIDE && settings.border_order == BORDER_ORDER_BELOW);
+  assert(!settings_layer_allowed(&settings) && border_inactive_is_invisible(&settings));
+  parse_pinned_field(&pin, "position=inside");
+  char* outside[] = {"position=outside"};
+  assert(parse_settings(&settings, 1, outside));
+  assert(settings.position == POSITION_OUTSIDE && settings.border_gap == 3);
+  assert(settings.show_background && !border_inactive_is_invisible(&settings));
+  assert(resolve_pin(&settings, &pin).position == POSITION_INSIDE);
+  parse_pinned_field(&pin, "position=default");
+  assert(resolve_pin(&settings, &pin).position == POSITION_OUTSIDE);
+}
+
+static void test_space_data(void) {
+  CFErrorRef error = NULL;
+  const char xml[] = "<plist version=\"1.0\"><array><string>invalid</string><dict/>"
+    "<dict><key>Spaces</key><array><dict/><dict><key>id64</key><integer>-1</integer></dict>"
+    "<dict><key>id64</key><string>4</string></dict>"
+    "<dict><key>id64</key><integer>4294967297</integer></dict></array></dict></array></plist>";
+  CFDataRef data = CFDataCreate(NULL, (const UInt8*)xml, sizeof(xml)-1);
+  CFPropertyListRef displays = CFPropertyListCreateWithData(NULL, data, 0, NULL, &error);
+  assert(displays && !error && !copy_space_ids(NULL) && !copy_space_ids(CFSTR("bad")));
+  CFArrayRef ids = copy_space_ids(displays);
+  assert(ids && CFArrayGetCount(ids) == 1 && space_number(CFArrayGetValueAtIndex(ids, 0)) == 4294967297ULL);
+  CFRelease(ids);
+  CFRelease(displays);
+  CFRelease(data);
+  assert(!valid_window_frame(CGRectZero) && !valid_window_frame(CGRectNull));
+  assert(!valid_window_frame(CGRectMake(NAN, 0, 100, 100)));
+  assert(!valid_window_frame(CGRectMake(0, 0, INFINITY, 100)));
+  CGRect screens[] = { CGRectMake(-800, -100, 800, 600), CGRectMake(0, 0, 1000, 700) };
+  assert(clipped_edges(CGRectMake(-795,-100,400,300),8,screens,2) == (INSET_LEFT | INSET_TOP));
+  assert(clipped_edges(CGRectMake(8,8,984,684),8,screens,2) == 0);
+  assert(clipped_edges(CGRectMake(-20,50,500,300),8,screens,2) == INSET_LEFT);
+  assert(clipped_edges(screens[1],8,screens,2) == 15);
+}
+
 int main(void) {
+  test_gap();
   test_mach_payload();
   test_window_corner_radius();
   test_table_growth_and_reuse();
   test_number_arrays();
   table_init(&g_blacklist, 16, test_hash_str, test_cmp_str);
   table_init(&g_whitelist, 16, test_hash_str, test_cmp_str);
+  test_commands();
+  test_space_data();
 
   struct settings settings = {};
   char glow_gradient[] =

@@ -150,7 +150,11 @@ struct AppearanceOptionsPanel: View {
                     .font(.system(size: 13, weight: .medium))
 
                 if store.config.backgroundEnabled {
-                    if store.config.order == .above {
+                    if store.config.position == .inside {
+                        Text("Inside borders hide the background fill. Your tint is saved for other placements.")
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
+                    } else if store.config.order == .above {
                         HStack(spacing: 8) {
                             Image(systemName: "exclamationmark.triangle.fill")
                                 .foregroundStyle(.orange)
@@ -178,6 +182,22 @@ struct AppearanceOptionsPanel: View {
     }
 }
 
+private struct GapControls: View {
+    @Binding var gap: Double
+
+    var body: some View {
+        Slider(value: $gap, in: 0...24, step: 0.5)
+            .accessibilityLabel("Border Gap")
+        Stepper(value: $gap, in: 0...64, step: 0.5) {
+            Text("\(gap.formatted(.number.precision(.fractionLength(1...3)))) pt")
+                .font(.system(size: 12, design: .monospaced))
+                .frame(minWidth: 56, alignment: .trailing)
+        }
+        .accessibilityLabel("Border Gap")
+        .accessibilityValue("\(gap.formatted()) points")
+    }
+}
+
 // MARK: - 2. Geometry & Behavior Panel
 
 struct GeometryBehaviorPanel: View {
@@ -185,6 +205,10 @@ struct GeometryBehaviorPanel: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
+            SettingsCard("Border Visibility", subtitle: "Pausing hides all borders, including window overrides. The daemon keeps running.") {
+                Toggle("Pause Borders", isOn: $store.config.paused)
+            }
+
             SettingsCard("Corner Style (style)", subtitle: "Controls how border corners conform to macOS window frames.") {
                 HStack(spacing: 12) {
                     ForEach(BorderStyleOption.allCases) { option in
@@ -229,7 +253,7 @@ struct GeometryBehaviorPanel: View {
                 }
             }
 
-            SettingsCard("Stroke Width & Display Resolution", subtitle: "Configure border thickness in points and Retina pixel scaling.") {
+            SettingsCard("Border Width, Gap & Resolution", subtitle: "The gap adds transparent space between the window and the border.") {
                 VStack(alignment: .leading, spacing: 12) {
                     HStack(spacing: 12) {
                         Text("Border Width")
@@ -259,6 +283,13 @@ struct GeometryBehaviorPanel: View {
                     }
                     .padding(.leading, 132)
 
+                    HStack(spacing: 12) {
+                        Text("Border Gap")
+                            .font(.system(size: 13, weight: .medium))
+                            .frame(width: 120, alignment: .leading)
+                        GapControls(gap: $store.config.gap)
+                    }
+
                     Divider()
 
                     Toggle(isOn: $store.config.hidpi) {
@@ -273,18 +304,37 @@ struct GeometryBehaviorPanel: View {
                 }
             }
 
-            SettingsCard("Window Z-Order (order)", subtitle: "Determines whether borders sit behind or in front of target windows.") {
-                Picker("Order", selection: $store.config.order) {
-                    ForEach(BorderOrderOption.allCases) { opt in
-                        Text(opt.title).tag(opt)
+            SettingsCard("Border Placement") {
+                Picker("Border Placement", selection: $store.config.position) {
+                    ForEach(BorderPositionOption.allCases) { option in
+                        Text(option.title).tag(option)
                     }
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
 
-                Text(store.config.order.subtitle)
+                Text(store.config.position.subtitle)
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Divider()
+
+                let inside = store.config.position == .inside
+                Picker("Window Z-Order", selection: inside ? .constant(.above) : $store.config.order) {
+                    ForEach(BorderOrderOption.allCases) { opt in
+                        Text(opt.title).tag(opt)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .disabled(inside)
+
+                Text(inside
+                     ? "Inside borders must draw above the window. Your previous order is saved."
+                     : store.config.order.subtitle)
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
 
             SettingsCard("Focus Transition Fade (fade_duration)", subtitle: "Smoothstep 120Hz color & glow interpolation when moving focus between windows.") {
@@ -352,18 +402,22 @@ struct EnginePerformancePanel: View {
                                 .foregroundStyle(effective ? Color.green : Color.orange)
                             VStack(alignment: .leading, spacing: 4) {
                                 if effective {
-                                    Text("Layer rendering is active. Inactive borders are invisible, so stacking is unaffected.")
+                                    Text(store.config.position == .automatic
+                                         ? "Windows with inset edges use CoreGraphics. Other windows use layer rendering."
+                                         : "Layer rendering is active. Inactive borders are invisible, so stacking is unaffected.")
                                     if !store.config.activeOnly && store.config.fadeDuration > 0 {
                                         Text("With a focus fade, the border of the window losing focus can briefly appear over the newly focused window.")
                                             .foregroundStyle(.secondary)
                                     }
+                                } else if store.config.position == .inside {
+                                    Text("Inside borders use CoreGraphics. Your layer preference is saved for other placements.")
                                 } else {
                                     Text("Using CoreGraphics instead. Your inactive borders (or background fill) are visible, and layer border windows would be drawn over the focused window. Disable Inactive Window Borders or turn on Active Window Only to use layer rendering.")
                                 }
                             }
                             .font(.system(size: 12))
                             Spacer(minLength: 8)
-                            if !effective {
+                            if !effective && store.config.position != .inside {
                                 VStack(alignment: .trailing, spacing: 6) {
                                     Button("Disable Inactive Borders") {
                                         store.config.inactiveBordersEnabled = false
@@ -727,6 +781,8 @@ struct WindowOverridesPanel: View {
     @State private var overrideInactiveColor = ColorStyleConfig(mode: .solid, glow: false, solidColor: ARGBColor(argb: 0x5545475A))
     @State private var overrideWidthEnabled = false
     @State private var overrideWidth: Double = 6.0
+    @State private var overrideGapEnabled = false
+    @State private var overrideGap: Double = 0.0
     @State private var overrideStyleEnabled = false
     @State private var overrideStyle: BorderStyleOption = .round
     @State private var overrideOrderEnabled = false
@@ -804,6 +860,13 @@ struct WindowOverridesPanel: View {
                 }
 
                 HStack(spacing: 16) {
+                    Toggle("Custom Gap", isOn: $overrideGapEnabled)
+                    if overrideGapEnabled {
+                        GapControls(gap: $overrideGap)
+                    }
+                }
+
+                HStack(spacing: 16) {
                     Toggle("Custom Corner Style", isOn: $overrideStyleEnabled)
                     if overrideStyleEnabled {
                         Picker("", selection: $overrideStyle) {
@@ -828,6 +891,8 @@ struct WindowOverridesPanel: View {
                         .frame(width: 220)
                     }
                 }
+                .disabled(store.config.position == .inside)
+                .help("Inside borders always draw above the window.")
 
                 HStack {
                     Spacer()
@@ -848,6 +913,7 @@ struct WindowOverridesPanel: View {
                             inactiveColor: overrideInactiveColor,
                             overrideWidth: overrideWidthEnabled,
                             width: overrideWidth,
+                            gap: overrideGapEnabled ? overrideGap : nil,
                             overrideStyle: overrideStyleEnabled,
                             style: overrideStyle,
                             overrideOrder: overrideOrderEnabled,
@@ -858,7 +924,7 @@ struct WindowOverridesPanel: View {
                         Label("Apply Window Override", systemImage: "macwindow.badge.plus")
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!(overrideActiveEnabled || overrideInactiveEnabled || overrideWidthEnabled || overrideStyleEnabled || overrideOrderEnabled))
+                    .disabled(!(overrideActiveEnabled || overrideInactiveEnabled || overrideWidthEnabled || overrideGapEnabled || overrideStyleEnabled || overrideOrderEnabled))
                 }
             }
 

@@ -21,7 +21,8 @@ static inline bool ax_check_trust(bool silent) {
   return trusted;
 }
 
-static inline uint32_t ax_get_front_window(int cid) {
+static inline uint32_t ax_resolve_front_window(int cid, bool* complete) {
+  *complete = false;
   ProcessSerialNumber psn;
   if (get_focus_process_psn(&psn) != noErr) return 0;
   int target_cid = 0;
@@ -30,15 +31,23 @@ static inline uint32_t ax_get_front_window(int cid) {
   }
 
   pid_t pid = 0;
-  SLSConnectionGetPID(target_cid, &pid);
+  if (SLSConnectionGetPID(target_cid, &pid) != kCGErrorSuccess || pid <= 0) return 0;
 
   AXUIElementRef app = AXUIElementCreateApplication(pid);
   CFTypeRef window = NULL;
-  AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &window);
+  if (!app) return 0;
+  AXError status = AXUIElementCopyAttributeValue(app, kAXFocusedWindowAttribute, &window);
+  *complete = status == kAXErrorNoValue || status == kAXErrorAttributeUnsupported;
   CFRelease(app);
   if (!window) return 0;
   uint32_t wid = 0;
   _AXUIElementGetWindow(window, &wid);
   CFRelease(window);
+  *complete = wid != 0;
   return wid;
+}
+
+static inline uint32_t ax_get_front_window(int cid) {
+  bool complete;
+  return ax_resolve_front_window(cid, &complete);
 }

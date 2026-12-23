@@ -48,3 +48,13 @@ mach_port_t mach_get_bs_port(char* bs_name);
 bool mach_listen(char* name, mach_port_msgcount_t queue_limit, CFMachPortCallBack callback, void* info);
 bool mach_server_begin(struct mach_server* mach_server, mach_handler handler);
 bool mach_send_message(mach_port_t port, void* message, uint32_t len);
+
+#define MACH_MESSAGE_MAX_PAYLOAD (1024U * 1024U)
+bool mach_encode_arguments(int count,
+                           char** arguments,
+                           void** payload,
+                           uint32_t* payload_size);
+bool mach_decode_arguments(void* payload,
+                           uint32_t payload_size,
+                           char*** arguments,
+                           int* count);

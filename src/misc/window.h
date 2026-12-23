@@ -166,9 +166,10 @@ static inline bool window_is_ignored(uint32_t wid,
   return false;
 }
 
-static inline uint32_t get_front_window_excluding(int cid,
+static inline uint32_t resolve_front_window(int cid, bool* complete,
                                                   const uint32_t* ignored_wids,
                                                   int ignored_count) {
+  *complete = false;
   uint32_t wid = 0;
 
   ProcessSerialNumber psn;
@@ -196,6 +197,7 @@ static inline uint32_t get_front_window_excluding(int cid,
       if (query) {
         CFTypeRef iterator = SLSWindowQueryResultCopyWindows(query);
         if (iterator && SLSWindowIteratorGetCount(iterator) > 0) {
+          *complete = true;
           while (SLSWindowIteratorAdvance(iterator)) {
             uint32_t candidate_wid = SLSWindowIteratorGetWindowID(iterator);
             if (!candidate_wid
@@ -205,7 +207,10 @@ static inline uint32_t get_front_window_excluding(int cid,
               continue;
             }
             bool shown = false;
-            SLSWindowIsOrderedIn(cid, candidate_wid, &shown);
+            if (SLSWindowIsOrderedIn(cid, candidate_wid, &shown) != kCGErrorSuccess) {
+              *complete = false;
+              break;
+            }
             if (!shown) continue;
 
             if (window_suitable(iterator)) {
@@ -228,6 +233,7 @@ static inline uint32_t get_front_window_excluding(int cid,
         CFRelease(query);
       }
     } else {
+      *complete = true;
       debug("Empty window list\n");
     }
     CFRelease(window_list);
@@ -236,11 +242,16 @@ static inline uint32_t get_front_window_excluding(int cid,
   return wid;
 }
 
+static inline uint32_t get_front_window_excluding(int cid, const uint32_t* ignored, int count) {
+  bool complete;
+  return resolve_front_window(cid, &complete, ignored, count);
+}
+
 static inline uint32_t get_front_window(int cid) {
   return get_front_window_excluding(cid, NULL, 0);
 }
 
-static inline uint64_t window_space_id(int cid, uint32_t wid) {
+static inline uint64_t window_direct_space_id(int cid, uint32_t wid) {
   uint64_t sid = 0;
 
   CFArrayRef window_list_ref = cfarray_of_cfnumbers(&wid,
@@ -255,16 +266,16 @@ static inline uint64_t window_space_id(int cid, uint32_t wid) {
 
 
   if (space_list_ref) {
-    CFIndex count = CFArrayGetCount(space_list_ref);
-    if (count > 0) {
-      CFNumberRef id_ref = (CFNumberRef)CFArrayGetValueAtIndex(space_list_ref,
-                                                               0             );
-      CFNumberGetValue(id_ref, CFNumberGetType(id_ref), &sid);
-    }
+    if (CFGetTypeID(space_list_ref) == CFArrayGetTypeID() && CFArrayGetCount(space_list_ref))
+      sid = space_number(CFArrayGetValueAtIndex(space_list_ref, 0));
     CFRelease(space_list_ref);
   }
   CFRelease(window_list_ref);
+  return sid;
+}
 
+static inline uint64_t window_space_id(int cid, uint32_t wid) {
+  uint64_t sid = window_direct_space_id(cid, wid);
   if (sid) return sid;
 
   CFStringRef uuid = SLSCopyManagedDisplayForWindow(cid, wid);

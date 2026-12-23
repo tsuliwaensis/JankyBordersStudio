@@ -63,13 +63,13 @@ enum SidebarSection: String, CaseIterable, Identifiable {
         case .appearance:
             return ["active_color", "inactive_color", "background_color", "color", "picker", "glow", "gradient", "solid", "2-side", "4-side", "per-side", "top", "bottom", "left", "right", "opacity", "alpha", "hex", "disable", "hide"]
         case .geometry:
-            return ["style", "round", "uniform", "square", "width", "thickness", "order", "above", "below", "hidpi", "retina", "fade", "fade_duration", "transition", "smoothstep"]
+            return ["pause", "resume", "none", "visibility", "auto", "automatic", "inside", "outside", "position", "edge", "placement", "style", "round", "uniform", "square", "width", "thickness", "gap", "spacing", "order", "above", "below", "hidpi", "retina", "fade", "fade_duration", "transition", "smoothstep"]
         case .engine:
             return ["renderer", "layer", "cg", "coreanimation", "coregraphics", "active_only", "memory", "ax_focus", "accessibility", "protection override", "system & app protection override", "yabai", "mission control"]
         case .filters:
             return ["blacklist", "whitelist", "exclude", "include", "filter", "app", "finder", "drop"]
         case .overrides:
-            return ["apply-to", "reset-override", "window", "wid", "override", "per-window"]
+            return ["apply-to", "reset-override", "window", "wid", "override", "per-window", "custom gap"]
         case .presets:
             return ["preset", "bordersrc", "config", "export", "import", "cli", "command"]
         case .daemon:
@@ -371,26 +371,6 @@ private struct ToastBannerView: View {
 
 // MARK: - About & License Views
 
-private struct UpstreamPullRequestItem: Identifiable {
-    let id: Int
-    let title: String
-    let url: URL
-
-    static let all: [UpstreamPullRequestItem] = [
-        UpstreamPullRequestItem(id: 191, title: "#191 fix: memory leak from unreleased CGContext on resize and orphaned borders", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/191")!),
-        UpstreamPullRequestItem(id: 195, title: "#195 Fix undefined behavior and unsafe fallback paths in events and drawings", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/195")!),
-        UpstreamPullRequestItem(id: 196, title: "#196 Add an active-only border mode", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/196")!),
-        UpstreamPullRequestItem(id: 203, title: "#203 [Feature] Add combined glow-gradient border style", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/203")!),
-        UpstreamPullRequestItem(id: 204, title: "#204 fix(border): debounce border redraws adaptively to prevent flicker without lag", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/204")!),
-        UpstreamPullRequestItem(id: 205, title: "#205 Harden IPC/event input handling against memory-safety bugs", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/205")!),
-        UpstreamPullRequestItem(id: 206, title: "#206 add a way to specify the colors of all borders", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/206")!),
-        UpstreamPullRequestItem(id: 208, title: "#208 perf: use CAContext nine-slice borders instead of a redrawn backing store", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/208")!),
-        UpstreamPullRequestItem(id: 210, title: "#210 fix mission control bug in macos 27", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/210")!),
-        UpstreamPullRequestItem(id: 211, title: "#211 add fade_duration option to fade border colors on focus change", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/211")!),
-        UpstreamPullRequestItem(id: 212, title: "#212 Fix order=above border flicker in Firefox", url: URL(string: "https://github.com/FelixKratz/JankyBorders/pull/212")!)
-    ]
-}
-
 private enum LicenseTextLoader {
     static func loadLicenseText() -> String {
         if let url = Bundle.main.url(forResource: "LICENSE", withExtension: nil),
@@ -470,36 +450,13 @@ struct AboutStudioView: View {
                 .padding(.top, 2)
             }
 
-            VStack(alignment: .leading, spacing: 10) {
-                Text("JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](https://github.com/FelixKratz/JankyBorders). Alongside a UI, this build incorporates several upstream pull requests that remained unmerged at the time of creation:")
-                    .font(.system(size: 12.5))
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Divider()
-
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 6) {
-                        ForEach(UpstreamPullRequestItem.all) { pr in
-                            Link(pr.title, destination: pr.url)
-                                .font(.system(size: 12))
-                                .lineLimit(1)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                    .padding(.vertical, 2)
-                }
-                .frame(height: 252)
-            }
-            .padding(14)
-            .background(Color.primary.opacity(0.04))
-            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.5)
-            )
+            Text("JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](https://github.com/FelixKratz/JankyBorders), bundling several upstream pull requests that remained unmerged at the time of creation. See the [README](https://github.com/tsuliwaensis/JankyBordersStudio/blob/main/README.md) for the full list of included PRs.") 
+                .font(.system(size: 12.5))
+                .multilineTextAlignment(.center)
+                .fixedSize(horizontal: false, vertical: true)
         }
         .padding(22)
-        .frame(width: 680)
+        .frame(width: 420)
         .background(Color(nsColor: .windowBackgroundColor))
         .sheet(isPresented: $showLicenseSheet) {
             LicenseWindowView {

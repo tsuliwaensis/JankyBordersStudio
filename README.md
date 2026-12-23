@@ -17,6 +17,7 @@ JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](http
 - [#212 Fix order=above border flicker in Firefox](https://github.com/FelixKratz/JankyBorders/pull/212)
 - [#215 Reduce CoreGraphics backing-store memory with border strips](https://github.com/FelixKratz/JankyBorders/pull/215)
 - [#216 Preserve native square window corners](https://github.com/FelixKratz/JankyBorders/pull/216)
+- [#217 Add a transparent gap between windows and borders](https://github.com/FelixKratz/JankyBorders/pull/217)
 
 ---
 
@@ -109,7 +110,7 @@ launchctl bootout gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon.v2
 | Gradient | `gradient(top_left=0x...,bottom_right=0x...)` or `gradient(top_right=0x...,bottom_left=0x...)` | Diagonal linear gradient with direction selector and **Swap** button. |
 | Outer Glow Toggle | `glow(<solid\|sides\|gradient>)` | Enables outer glow shadow on solid, 2-side, 4-side, or gradient borders. |
 | Enable Inactive Window Borders | `inactive_color=0x00000000` (off) / saved color (on) | Toggles outlines on unfocused windows on or off while preserving your configured inactive color style and enabling `renderer=layer` when off. With Active Window Only off, the daemon releases each unfocused window’s border surfaces once its inactive style is fully transparent and any fade finishes. Refocusing recreates them. |
-| Window Background Fill | `background_color=0xAARRGGBB` (`0x00000000` when off) | Translucent interior tint behind windows (visible when `order=below`; gradients disallowed per engine spec). |
+| Window Background Fill | `background_color=0xAARRGGBB` (`0x00000000` when off) | Translucent interior tint behind windows with `order=below`. Inset borders suppress it. Gradients are unsupported. |
 
 #### Style & Motion
 
@@ -117,8 +118,11 @@ launchctl bootout gui/$(id -u)/com.rhpt.JankyBordersStudio.daemon.v2
 
 | Setting | Option | Notes |
 | :--- | :--- | :--- |
+| Pause Borders | `style=none` | Hides all borders while the daemon keeps running. Turn it off to restore the selected corner style and window overrides. |
+| Border Placement | `position=outside\|inside\|auto` | Choose Outside (default), Inside or Automatic. Automatic moves clipped edges inside. |
 | Corner Style Cards | `style=round` \| `uniform` \| `square` | `round` matches native macOS window radii, including square corners when the reported radius is zero; `uniform` uses fixed 9pt corners; `square` uses sharp 90° corners. |
 | Border Width Slider & Stepper | `width=<float>` | Adjustable from `0.5pt` to `64.0pt` with quick-width chips (`2pt`–`12pt`). |
+| Border Gap Slider & Stepper | `gap=<float>` | Leave transparent space between the window edge and the stroke. The slider covers 0–24 points and the stepper goes up to 64 points, both in half-point steps. |
 | Retina HiDPI Rendering | `hidpi=on\|off` | Enables 2x Retina backing scale for crisp curves and shadows. |
 | Window Z-Order | `order=below\|above` | `above` pins focused non-proxy borders to `sub_level + 1` to eliminate z-order flicker. |
 | Focus Transition Fade | `fade_duration=<float>` | Smoothstep 120Hz color and glow transition in milliseconds (`0ms` disables). |
@@ -153,10 +157,10 @@ Studio records a selected app as `bundle:<CFBundleIdentifier>` when available an
 
 | Setting| Option | Notes |
 | :--- | :--- | :--- |
-| Open Window Picker + Override Builder | `apply-to=<wid> ...` | Enumerates live on-screen windows via `CGWindowListCopyWindowInfo` (`App · Title (#WID)`) and applies custom per-window colors, glow, width, style, or order. |
+| Open Window Picker + Override Builder | `apply-to=<wid> ...` | Enumerates live on-screen windows via `CGWindowListCopyWindowInfo` (`App · Title (#WID)`) and applies custom per-window colors, glow, width, gap, style, or order. |
 | Clear Override | `reset-override=<wid>` | Clears a per-window override live and restores global border settings for that window. |
 
-Enable only the fields you want to pin. For example, leave **Custom Active Border** off and enable **Custom Width** to keep one window wider while it follows global color changes. Pins survive renderer recreation and Active Window Only focus switches. Studio checks the owning process before replaying saved pins. Closing a window retires its pin, and clearing a pin restores the current global values.
+Enable only the fields you want to pin. For example, leave **Custom Active Border** off and enable **Custom Width** to keep one window wider while it follows global color changes. Enable **Custom Gap** and set it to 0 to remove the gap for one window. Leave it off to follow the global gap. Pins survive renderer recreation and Active Window Only focus switches. Studio checks the owning process before replaying saved pins. Closing a window retires its pin, and clearing a pin restores the current global values.
 
 #### Presets & Config
 
@@ -190,6 +194,7 @@ All options below can be passed on startup, placed in `~/.config/borders/borders
 | `active_only=<boolean>` | `on`, `off` | `off` | **PR-196** | Only draws and keeps a border alive for the currently focused window (detaching and reusing the single border instance as focus changes), lowering backing-surface / WindowServer memory usage. When `on`, `inactive_color` has no visible effect. |
 | `renderer=<cg\|layer>` | `cg`, `layer` | `cg` | **PR-208**, **PR-215** | Selects the rendering backend. `cg` (default) draws each eligible border into four edge windows stacked with the target. `layer` renders via CoreAnimation (`CAContext` / `CALayer` nine-slice templates + `CAGradientLayer`) on a backing-store-free type-5 SkyLight window. macOS stacks those windows above all regular windows, so `layer` is only used while inactive borders are invisible (fully transparent `inactive_color`, no visible `background_color` with `order=below`) or with `active_only=on`; otherwise borders fall back to `cg` automatically (also used if `layer` symbols are unavailable). |
 | `fade_duration=<float>` | Non-negative finite float (ms) | `0` | **PR-210**, **PR-211** | Duration in milliseconds of the smoothstep color and glow transition when focus moves between windows: the unfocused window fades toward `inactive_color` while the newly focused window fades toward `active_color`. `0` disables the transition. |
+| `gap=<float>` | Finite float (points) | `0` | **PR-217** | Moves the stroke away from the window edge in the selected direction without changing its width. For example, `width=5 gap=3` leaves 3 clear points before the 5-point stroke. Negative values become zero. Existing configurations and presets default to zero. |
 
 ### Expanded `<color>` & `glow(...)` Syntax (`active_color`, `inactive_color`, `background_color`)
 
@@ -224,23 +229,41 @@ All options below can be passed on startup, placed in `~/.config/borders/borders
    > [!NOTE]
    > `background_color` only accepts solid/glow colors and rejects `gradient(...)` arguments.
 
+### Pausing and border placement
+
+Use **Style & Motion → Pause Borders** to hide borders without changing the login item. Studio saves the chosen corner shape alongside the paused state. From the command line, use `borders --update-only style=none` to pause and send a visible style such as `borders --update-only style=round` to resume.
+
+Choose **Style & Motion → Border Placement**. The same options work in the CLI and with `apply-to=<wid>`.
+
+| Placement | CLI | Behavior |
+| --- | --- | --- |
+| Outside | `position=outside` or `position=default` | Draw around the window. This is the default. Studio continues to write `position=default` for compatibility. |
+| Inside | `position=inside` | Draw all four edges over the window content. With `width=5 gap=3`, the stroke starts 3 points inside the window and extends to 8 points inside. |
+| Automatic | `position=auto` | Move an edge inside only when it would otherwise be clipped. With the same settings, each edge needs 8 points of clearance on the display containing most of the window. |
+
+Inside and Automatic help keep borders visible on tiled, maximized and native fullscreen windows. Any inset edge makes the whole border use CoreGraphics above the window and suppresses the background fill. A parent with an attached sheet retains its lower stacking priority. Inside disables **Window Z-Order**. Studio remembers the selected order, renderer and tint for when placement allows them again. Existing presets with automatic placement enabled retain Automatic.
+
 ### Summary
 
 | Option | Values | Default | Description |
 | :--- | :--- | :--- | :--- |
-| `style=<style>` | `round` (`r`), `square` (`s`), `uniform` (`u`) | `round` | Border corner style (`round` matches macOS window corner radii, including zero for square windows; `uniform` uses fixed 9pt radius with corner fill; `square` draws sharp corners). |
+| `style=<style>` | `round` (`r`), `square` (`s`), `uniform` (`u`), `none` (`n`) | `round` | Use `none` to hide borders. Border corner style (`round` matches macOS window corner radii, including zero for square windows; `uniform` uses a 9pt base radius with corner fill only at zero gap; `square` draws sharp corners). |
 | `order=<order>` | `above` (`a`), `below` (`b`) | `below` | Orders border windows above or below target windows. With **PR-212**, focused `order=above` borders pin to `sub_level + 1` to eliminate z-order flicker. |
-| `width=<float>` | Float (points) | `4.0` | Border stroke width in points. |
+| `position=<mode>` | `outside` (`default`), `inside`, `auto` | `outside` | Place the stroke outside, inside, or move only clipped edges inside. |
+| `width=<float>` | Positive finite float (points) | `4.0` | Border stroke width in points. |
+| `gap=<float>` | Float (points) | `0` | Transparent spacing between the window and border. Supports `apply-to=<wid>` and live updates. |
 | `hidpi=<boolean>` | `on`, `off` | `off` | Enables 2x Retina scale factor for border rendering. |
 | `ax_focus=<boolean>` | `on`, `off` | Auto (`AXIsProcessTrusted`) | Uses the Accessibility API to resolve the frontmost window for window-manager compatibility. |
 | `blacklist=<app_list>` | Comma-separated app names | Empty (disabled) | Excludes matching bundle identifiers, bundle filenames, or executable and legacy process names from receiving borders (e.g. `blacklist="Safari,kitty"`). |
 | `whitelist=<app_list>` | Comma-separated app names | Empty (disabled) | Restricts borders to matching applications when non-empty. |
-| `apply-to=<wid>` | Window ID (`uint32_t`) | `0` (global) | Applies settings in the command as a per-window override to a specific window ID. |
+| `apply-to=<wid>` | Positive window ID (`uint32_t`) | Omitted (global) | Applies settings in the command as a per-window override to a specific window ID. |
 | `reset-override=<wid>` | Window ID (`uint32_t`) | — | Clears a per-window override on the specified window ID and restores global settings. |
 | `--start-only` | First argument | — | Starts the engine and fails if another instance owns the service. |
 | `--update-only` | First argument | — | Sends settings to an existing engine and fails if none is available. |
 | `--version`, `-v` | Flag | — | Prints version (`borders-v1.9.0`) and exits. |
 | `--help`, `-h` | Flag | — | Prints man-page help hint and exits. |
+
+The daemon validates each command before applying changes. Omit `apply-to` for global updates. A zero, malformed or duplicate target, conflicting reset, invalid owner PID, invalid value or global-only option mixed with a window target rejects the entire command. Filters, `active_only` and `ax_focus` are global. A reset takes a window ID and optionally its owner PID. Studio verifies the owner when replaying overrides. Width, gap and fade duration take numbers without unit suffixes.
 
 ### Example Configuration (`~/.config/borders/bordersrc`)
 
@@ -250,6 +273,7 @@ All options below can be passed on startup, placed in `~/.config/borders/borders
 options=(
   style=round
   width=5.0
+  gap=3.0
   hidpi=on
   renderer=cg
   active_only=off
@@ -265,9 +289,24 @@ borders "${options[@]}"
 
 ---
 
+## Qeesung Fork
+
+The following fixes, enhancements, and features from [qeesung/JankyBorders](https://github.com/qeesung/JankyBorders) were integrated into the project.
+
+| Item | Result |
+| --- | --- |
+| FIX | Validated complete commands, bounded both IPC paths to 1 MiB, preserved short forms and rejected bad targets before changing settings, filters or pins. Omit the target for global updates. Explicit `apply-to=0` is rejected to prevent accidental global edits. |
+| FIX | Reused the stroke gradient for the uniform corner fill at zero gap. Independent pixel checks cover both gradient directions, transparent endpoints and glow. |
+| ENHANCEMENT | Checked Space dictionaries, numeric IDs, allocation sizes and geometry. Collected valid entries with a Core Foundation array to avoid repeated raw reallocations. |
+| ENHANCEMENT | Separated incomplete focus lookups from confirmed empty results, cancelled superseded retries and checked each overlay's actual Space after migration. Only missing strips are moved again. |
+| ENHANCEMENT | Drained display-link callbacks before tearing down a proxy. Covered partial startup, delayed stop, late callbacks, rapid simulated animations and a target closing with a proxy. |
+| ENHANCEMENT | Removed the 1,024-entry limit on notification registration. A live regression reproduced a missed same-app focus switch in Active Window Only. Subscribing to eligible siblings of the tracked window fixed both directions. A preliminary benchmark averaged 0.271 ms over 100 visible-Space scans with about 10 candidates on this Mac. The implementation limits the additional lookup to the tracked owner. |
+| NEW | Added **Pause Borders** in Style & Motion and `style=none`. Studio remembers the selected corner style. Resuming preserves overrides, including those on windows that were pinned before pausing. |
+| NEW | Explicit placement with `position=inside\|center\|outside` **Automatic** in the Border Placement picker retains `position=auto`. Affected windows temporarily use CoreGraphics and suppress the background fill. Normal rendering returns when the window moves clear. Existing saved Automatic preferences migrate on load. **Outside** is the default. Both `position=outside` and `position=default` work. **Inside** uses `position=inside` and measures the gap inward. It draws above the target using CoreGraphics, suppresses background fill and preserves the saved order, tint and renderer. Sheet stacking still takes priority. |
+
 ## Summary of Merged Pull Requests & Technical Reconciliations
 
-This repository merges 13 upstream pull requests onto `JankyBorders` (base commit `a7297ca7d1933f3a30b12e8f10750e8d84eeee1e`) in `src/`:
+This repository merges 14 upstream pull requests onto `JankyBorders` (base commit `a7297ca7d1933f3a30b12e8f10750e8d84eeee1e`) in `src/`:
 
 | PR | Branch / Topic | Source Commit | Base Version | Key Changes Merged |
 | :--- | :--- | :--- | :--- | :--- |
@@ -284,6 +323,7 @@ This repository merges 13 upstream pull requests onto `JankyBorders` (base commi
 | [**PR-212**](https://github.com/FelixKratz/JankyBorders/pull/212) | `fix-order-above-flicker` | `72a1186` | `v1.9.0` | Pinned focused, non-proxy borders when `order=above` to `sub_level + 1` in `SLSTransactionSetWindowSubLevel` (`src/border.c`) to prevent focused borders from flickering behind their target window. |
 | [**PR-215**](https://github.com/FelixKratz/JankyBorders/pull/215) | CoreGraphics border strips | `bb6b8c8` | `v1.9.0` | Allocates backing stores around the edges of eligible windows and releases each graphics context after drawing. |
 | [**PR-216**](https://github.com/FelixKratz/JankyBorders/pull/216) | Native square window corners | `1686526` | `v1.9.0` | Preserves a reported zero corner radius for `style=round`, with a 9-point fallback when the radius is unavailable. |
+| [**PR-217**](https://github.com/FelixKratz/JankyBorders/pull/217) | Transparent border gap | `dac3283` | `v1.9.0` | Adds `gap=<float>` for all corner styles. Studio exposes it in Style & Motion, the live preview, presets and window overrides. |
 
 ### Technical Reconciliations & Conflict Resolutions
 
@@ -305,6 +345,8 @@ This repository merges 13 upstream pull requests onto `JankyBorders` (base commi
    - Placed `g_blacklist_enabled`, `g_blacklist`, `g_whitelist_enabled`, and `g_whitelist` in `src/parse.c` (`extern` in `src/border.h`) so both `borders` and `ColorStyleTests` link cleanly.
 7. **CoreGraphics strip rendering (PR-215).** Four nonoverlapping edge windows leave the transparent center unallocated. Small or fractional-size border frames, background fills, and yabai animation proxies use one full-size window. The strips share the target’s Space, stacking order and visibility. Each strip samples the same full-frame drawing coordinates so gradients, side colors, glow and focus fades line up across edges. CoreAnimation continues to use a single layer window.
 
+8. **Transparent spacing (PR-217).** CoreGraphics and CoreAnimation use the same stroke geometry. Rounded outlines expand with the gap, while square corners, including native zero-radius corners from PR-216, stay square. Glow stays outside the gap. At `gap=0`, the original corner fills and thick square border behavior are preserved.
+
 ---
 
 ## Build and test
@@ -318,6 +360,13 @@ xcodebuild -project JankyBordersStudio.xcodeproj -scheme 'JankyBorders Studio' -
 
 XCTest runs the C parser suite alongside Swift tests for configuration ownership, Bash argument round-tripping, daemon discovery, bundle filters, and login-agent recovery. Migration coverage includes a temporary launchd job and simulated registration and approval outcomes.
 
+Run the isolated daemon checks for argument decoding, notification coverage, focus and Space recovery, Mission Control, display-link shutdown and the placement comparisons, including the test-only centered stroke. The second command runs AddressSanitizer and UndefinedBehaviorSanitizer, then ThreadSanitizer on the display-link lifecycle.
+
+```sh
+./tests/run_daemon_regressions.sh
+./tests/run_daemon_regressions.sh --sanitize
+```
+
 Run the standalone CoreGraphics regression from the project root to compare strip and full-frame pixels at 1× and 2×.
 
 ```sh
@@ -326,10 +375,16 @@ clang -O3 -std=c99 -Wl,-dead_strip tests/border_pieces_test.c src/animation.c sr
 ./build/border_pieces_test
 ```
 
-Run the AppKit fixture in an unlocked macOS session. Leave its windows in front until the checks finish. The runner builds a temporary daemon with unique service names, limits it to the test windows, and stops it on exit. It exercises moves, resizes, focus, sheets, popover dismissal, configuration changes and simulated yabai animations.
+Run the AppKit fixture in an unlocked macOS session. Leave its windows in front until the checks finish. The runner builds a temporary daemon with unique service names, limits it to the test windows, and stops it on exit. It exercises moves, resizes, focus, sheets, popover dismissal, configuration changes, pause and resume, overlapping windows, explicit and automatic placement, same-app focus changes and simulated yabai animations.
 
 ```sh
 ./tests/run_live_border_test.sh
+```
+
+Run the optional transition test separately. It moves a temporary window to a second display when available, then enters and exits native fullscreen on the primary display. Keep the fixture in front. The test checks overlay geometry, stacking and Space membership. It also pauses and resumes borders in fullscreen.
+
+```sh
+./tests/run_live_border_test.sh --transitions
 ```
 
 ## Source Code Map
@@ -347,7 +402,7 @@ Run the AppKit fixture in an unlocked macOS session. Leave its windows in front 
 | `ui/generate_icon.swift` | CoreGraphics utility script used to render the vector app icon artwork. |
 | `ui/com.rhpt.JankyBordersStudio.daemon.v2.plist` | Bundled `SMAppService` agent for the background daemon. The previous plist is retained for migration. |
 | `src/borders-Info.plist` | Embedded `__TEXT,__info_plist` metadata for `borders` (`Janky Borders`, `com.rhpt.JankyBordersStudio.daemon`). |
-| `src/*` | Merged C99/ObjC `borders` daemon (`v1.9.0` + PRs `#191`–`#216` + macOS 27 modal, lifecycle, and safety fixes). |
+| `src/*` | Merged C99/ObjC `borders` daemon (`v1.9.0` + PRs `#191`–`#217` + macOS 27 modal, lifecycle, and safety fixes). |
 | `tests/color_style_test.c` | C unit tests (`ColorStyleTests` target) for color/glow/gradient/per-side parsing, interpolation, layer fallback, modal window filtering, focus lookup, and `apply-to` / `reset-override`. |
 | `tests/JankyBordersTests.swift` | XCTest bundle (`JankyBordersStudioTests` target) verifying Swift models, `bordersrc` round-trip serialization, daemon/process helpers, Help windows, bundled license, and executing `ColorStyleTests`. |
 | `ui/BordersrcFile.swift` | Startup-file discovery, generated-file recognition, backup, and explicit adoption. |

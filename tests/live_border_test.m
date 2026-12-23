@@ -7,11 +7,12 @@
 // window, either as one full window or as the four strip windows
 // (top, bottom, left, right), and that no stray border windows are left.
 //
-// usage: live_border_test <borders pid> <borders client binary> [strips]
+// usage: live_border_test <borders pid> <borders client binary> [strips [--transitions]]
 // With `strips` the exact piece count (1 or 4) is verified as well.
 // The running instance is expected to use width=8 and no background.
 #import <AppKit/AppKit.h>
 #include "../src/mach.h"
+#include "../src/misc/extern.h"
 
 #define PADDING 8.0
 
@@ -21,15 +22,24 @@ static bool g_expect_strips = false; // verify the strip layout is used
 static int g_expect_pieces = 4;       // with g_expect_strips: 1 or 4
 static int g_failures = 0;
 static int g_checks = 0;
+static bool g_requires_focus;
 
 struct tracked {
   NSWindow* window;
   CGFloat width;      // expected border width of this window
   bool expect_border; // whether a border is expected at all
+  CGFloat gap;
 };
 
 static struct tracked g_windows[8];
 static int g_window_count = 0;
+
+static void require_foreground(void) {
+  if (g_requires_focus && NSWorkspace.sharedWorkspace.frontmostApplication.processIdentifier != getpid()) {
+    fprintf(stderr, "Live fixture lost foreground focus during a focus-dependent check. Run again with the test windows in front.\n");
+    exit(2);
+  }
+}
 
 static void pump(double seconds) {
   // This standalone fixture has no NSApplication.run() loop. Dispatch AppKit
@@ -41,9 +51,10 @@ static void pump(double seconds) {
     if (event) [NSApp sendEvent:event];
     [NSApp updateWindows];
   }
+  require_foreground();
 }
 
-static void send_config(NSArray<NSString*>* args) {
+static bool run_client(NSArray<NSString*>* args) {
   NSTask* task = [NSTask new];
   task.executableURL = [NSURL fileURLWithPath:@(g_client)];
   task.arguments = [@[@"--update-only"] arrayByAddingObjectsFromArray:args];
@@ -53,7 +64,18 @@ static void send_config(NSArray<NSString*>* args) {
     exit(2);
   }
   [task waitUntilExit];
-  if (task.terminationStatus != 0) {
+  return task.terminationStatus == 0;
+}
+
+static void expect_rejected(NSArray<NSString*>* args) {
+  bool rejected = !run_client(args);
+  ++g_checks;
+  if (!rejected) ++g_failures;
+  printf("%s rejected %s\n", rejected ? "ok  " : "FAIL", args.description.UTF8String);
+}
+
+static void send_config(NSArray<NSString*>* args) {
+  if (!run_client(args)) {
     fprintf(stderr, "Client failed for %s\n", args.description.UTF8String);
     exit(2);
   }
@@ -213,7 +235,8 @@ static NSArray<NSNumber*>* visible_border_ids(struct tracked target) {
     }
   }
   if (CGRectIsNull(frame)) return @[];
-  CGRect expected = CGRectInset(frame, -target.width - PADDING, -target.width - PADDING);
+  CGFloat offset = target.width + target.gap + PADDING;
+  CGRect expected = CGRectInset(frame, -offset, -offset);
   NSMutableArray* candidates = [NSMutableArray new];
   for (NSDictionary* info in list) {
     if ([info[(id)kCGWindowOwnerPID] intValue] == g_borders_pid
@@ -225,6 +248,25 @@ static NSArray<NSNumber*>* visible_border_ids(struct tracked target) {
   NSString* error = nil;
   if (verify_border(frame, expected, candidates, matched, &error) <= 0) return @[];
   return [matched valueForKey:(id)kCGWindowNumber];
+}
+
+static void check_inside_overlap(struct tracked back, struct tracked front) {
+  NSArray* order = [window_list() valueForKey:(id)kCGWindowNumber];
+  NSUInteger frontIndex = [order indexOfObject:@(front.window.windowNumber)];
+  NSUInteger backIndex = [order indexOfObject:@(back.window.windowNumber)];
+  NSArray* frontPieces = visible_border_ids(front);
+  NSArray* backPieces = visible_border_ids(back);
+  bool ok = NSIntersectsRect(back.window.frame, front.window.frame)
+            && frontIndex < backIndex && backIndex != NSNotFound
+            && frontPieces.count == 4 && backPieces.count == 4;
+  for (NSNumber* wid in frontPieces) ok &= [order indexOfObject:wid] < frontIndex;
+  for (NSNumber* wid in backPieces) {
+    NSUInteger index = [order indexOfObject:wid];
+    ok &= frontIndex < index && index < backIndex;
+  }
+  ++g_checks;
+  if (!ok) ++g_failures;
+  printf("%s inside overlays respect overlapping windows\n", ok ? "ok  " : "FAIL");
 }
 
 static void check_inactive_surfaces(struct tracked a, struct tracked b, NSString* renderer, int fade_ms) {
@@ -277,7 +319,7 @@ static void check(NSString* step) {
       }
     }
 
-    CGFloat offset = tracked->width + PADDING;
+    CGFloat offset = tracked->width + tracked->gap + PADDING;
     CGRect expected = CGRectInset(target, -offset, -offset);
     NSMutableArray<NSDictionary*>* candidates = [NSMutableArray new];
     if (visible) {
@@ -408,7 +450,7 @@ static void check_proxy(NSString* step, int i, bool animating) {
       target = cg_bounds(info);
     }
   }
-  CGFloat offset = g_windows[i].width + PADDING;
+  CGFloat offset = g_windows[i].width + g_windows[i].gap + PADDING;
   CGRect expected = CGRectInset(target, -offset, -offset);
 
   int hidden = 0, visible = 0;
@@ -457,13 +499,142 @@ static int add_window(NSRect frame) {
   return g_window_count++;
 }
 
+// This mode owns exactly one target. WindowServer lists windows front to back.
+// Query actual Space membership, since a successful move request alone does
+// not tell us whether all the overlays made it to the destination.
+static NSArray<NSNumber*>* spaces_for(NSNumber* wid) {
+  return CFBridgingRelease(SLSCopySpacesForWindows(SLSMainConnectionID(), 0x7,
+                                                  (__bridge CFArrayRef)@[wid]));
+}
+
+static NSNumber* check_transition(NSString* step, NSScreen* screen, bool above) {
+  struct tracked target = g_windows[0];
+  check(step);
+  NSNumber* wid = @(target.window.windowNumber);
+  NSArray* spaces = spaces_for(wid);
+  NSArray* order = [window_list() valueForKey:(id)kCGWindowNumber];
+  NSUInteger index = [order indexOfObject:wid];
+  NSArray* pieces = visible_border_ids(target);
+  bool ok = [target.window.screen isEqual:screen] && index != NSNotFound
+            && spaces.count == 1 && pieces.count == g_expect_pieces;
+  for (NSNumber* strip in pieces) {
+    NSUInteger position = [order indexOfObject:strip];
+    NSArray* actual = spaces_for(strip);
+    if (position == NSNotFound || (position < index) != above || ![actual isEqual:spaces]) {
+      fprintf(stderr, "strip %d at %lu, target at %lu, strip Spaces %s\n",
+              strip.intValue, position, index, actual.description.UTF8String);
+      ok = false;
+    }
+  }
+  ++g_checks;
+  if (!ok) ++g_failures;
+  printf("%s %s — %lu overlay(s) %s target on Space %llu\n", ok ? "ok  " : "FAIL",
+         step.UTF8String, pieces.count, above ? "above" : "below",
+         [spaces.firstObject unsignedLongLongValue]);
+  return spaces.firstObject;
+}
+
+static bool toggle_fullscreen(NSWindow* window, bool enter) {
+  NSNotificationCenter* center = NSNotificationCenter.defaultCenter;
+  __block bool finished = false;
+  id token = [center addObserverForName:enter ? NSWindowDidEnterFullScreenNotification
+                                             : NSWindowDidExitFullScreenNotification
+                                 object:window queue:nil usingBlock:^(NSNotification* note) {
+    finished = true;
+  }];
+  [window toggleFullScreen:nil];
+  NSDate* deadline = [NSDate dateWithTimeIntervalSinceNow:5];
+  while (!finished && deadline.timeIntervalSinceNow > 0) pump(0.05);
+  [center removeObserver:token];
+  pump(1.2);
+  return finished && !!(window.styleMask & NSWindowStyleMaskFullScreen) == enter;
+}
+
+static int run_transitions(void) {
+  NSArray<NSScreen*>* screens = NSScreen.screens;
+  NSScreen* primary = screens.firstObject;
+  NSRect frame = NSMakeRect(NSMidX(primary.frame) - 240, NSMidY(primary.frame) - 160, 480, 320);
+  int i = add_window(frame);
+  NSWindow* window = g_windows[i].window;
+  window.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
+  g_windows[i].gap = 3;
+  send_config(@[@"gap=3", @"position=auto", @"order=below", @"renderer=cg"]);
+  NSRect original = window.frame;
+  NSNumber* home = check_transition(@"primary display", primary, false);
+  send_config(@[@"position=inside", @"background_color=0x44778899",
+                @"active_color=gradient(top_left=0xffff0000,bottom_right=0xff0000ff)"]);
+  check_transition(@"inside with fill suppressed", primary, true);
+  send_config(@[@"position=outside"]);
+  g_expect_pieces = 1;
+  check_transition(@"outside restores order and fill", primary, false);
+  send_config(@[@"position=auto", @"background_color=0x00000000"]);
+  g_expect_pieces = 4;
+  if (screens.count > 1) {
+    NSScreen* second = screens[1];
+    NSPoint center = NSMakePoint(NSMidX(second.frame) - 240, NSMidY(second.frame) - 160);
+    [window setFrameOrigin:center];
+    pump(1.2);
+    check_transition(@"second display", second, false);
+    send_config(@[@"position=inside"]);
+    check_transition(@"inside on second display", second, true);
+    send_config(@[@"position=auto"]);
+    [window setFrameOrigin:NSMakePoint(NSMinX(second.frame), center.y)];
+    pump(0.6);
+    check_transition(@"second display edge", second, true);
+    [window setFrameOrigin:original.origin];
+    pump(1.2);
+    check_transition(@"back on primary", primary, false);
+  } else {
+    puts("SKIP second display unavailable");
+  }
+
+  bool entered = toggle_fullscreen(window, true);
+  NSNumber* fullscreen = check_transition(@"native fullscreen", primary, true);
+  if (entered) {
+    send_config(@[@"position=inside"]);
+    check_transition(@"inside native fullscreen", primary, true);
+    send_config(@[@"style=none"]);
+    g_windows[i].expect_border = false;
+    check(@"paused in fullscreen");
+    g_requires_focus = true;
+    send_config(@[@"style=round", @"active_only=on", @"renderer=layer",
+                  @"position=default", @"order=above"]);
+    g_windows[i].expect_border = true;
+    g_expect_pieces = 1;
+    check_transition(@"resumed fullscreen layer", primary, true);
+    send_config(@[@"position=inside"]);
+    g_expect_pieces = 4;
+    check_transition(@"inside overrides layer", primary, true);
+    send_config(@[@"position=outside"]);
+    g_expect_pieces = 1;
+    check_transition(@"outside restores layer", primary, true);
+    send_config(@[@"position=auto"]);
+    g_expect_pieces = 4;
+    check_transition(@"active-only fullscreen insets", primary, true);
+    g_requires_focus = false;
+    send_config(@[@"active_only=off", @"renderer=cg", @"order=below"]);
+  }
+  bool exited = (window.styleMask & NSWindowStyleMaskFullScreen) && toggle_fullscreen(window, false);
+  NSNumber* restored = check_transition(@"after fullscreen", primary, false);
+  bool ok = entered && exited && fullscreen && ![home isEqual:fullscreen]
+            && [home isEqual:restored] && rect_eq(window.frame, original);
+  ++g_checks;
+  if (!ok) ++g_failures;
+  printf("%s fullscreen Space round trip and frame restoration\n", ok ? "ok  " : "FAIL");
+  [window close];
+  pump(0.6);
+  check(@"close");
+  printf("%d checks, %d failures\n", g_checks, g_failures);
+  return g_failures ? 1 : 0;
+}
+
 static void set_width(CGFloat width) {
   for (int i = 0; i < g_window_count; i++) g_windows[i].width = width;
 }
 
 int main(int argc, char** argv) {
-  if (argc < 3) {
-    fprintf(stderr, "usage: %s <borders pid> <borders binary>\n", argv[0]);
+  if (argc < 3 || argc > 5 || (argc == 5 && strcmp(argv[4], "--transitions") != 0)) {
+    fprintf(stderr, "usage: %s <borders pid> <borders binary> [strips [--transitions]]\n", argv[0]);
     return 2;
   }
   g_borders_pid = atoi(argv[1]);
@@ -477,12 +648,25 @@ int main(int argc, char** argv) {
     [NSApp finishLaunching];
     [NSApp activateIgnoringOtherApps:YES];
 
+    if (argc == 5) return run_transitions();
+
     int a = add_window(NSMakeRect(120, 200, 600, 400));
     int b = add_window(NSMakeRect(900, 150, 500, 500));
     pump(1.5);
     check(@"create");
     check_popover_dismissal(g_windows[b].window);
+    send_config(@[@"position=inside", @"order=below"]);
+    check_popover_dismissal(g_windows[b].window);
+    NSPoint previous = g_windows[b].window.frame.origin;
+    [g_windows[b].window setFrameOrigin:NSMakePoint(420, 180)];
+    pump(0.5);
+    check_inside_overlap(g_windows[a], g_windows[b]);
+    [g_windows[b].window setFrameOrigin:previous];
+    send_config(@[@"position=outside"]);
 
+    g_windows[a].gap = g_windows[b].gap = 4;
+    send_config(@[ @"gap=4" ]);
+    check(@"live gap update");
     [g_windows[a].window setFrameOrigin:NSMakePoint(200, 260)];
     pump(0.5);
     check(@"move");
@@ -526,12 +710,14 @@ int main(int argc, char** argv) {
       fprintf(stderr, "Sheet focus checks require the test app to be frontmost in an unlocked session.\n");
       return 2;
     }
+    g_requires_focus = true;
     g_windows[b].expect_border = false;
     for (NSString* renderer in @[ @"renderer=cg", @"renderer=layer" ]) {
       check_inactive_surfaces(g_windows[a], g_windows[b], renderer, 0);
       check_inactive_surfaces(g_windows[a], g_windows[b], renderer, 600);
     }
-    send_config(@[ @"renderer=cg", @"fade_duration=0" ]);
+    g_windows[a].gap = g_windows[b].gap = 0;
+    send_config(@[ @"renderer=cg", @"fade_duration=0", @"gap=0" ]);
     for (NSString* mode in @[ @"active_only=off", @"active_only=on" ]) {
       send_config(@[mode, @"inactive_color=0x00000000", @"order=above", @"ax_focus=off"]);
       [g_windows[a].window beginSheet:sheet completionHandler:nil];
@@ -544,11 +730,40 @@ int main(int argc, char** argv) {
       pump(0.8);
       check([@"sheet dismissed, " stringByAppendingString:mode]);
     }
+    [g_windows[b].window makeKeyAndOrderFront:nil];
+    g_windows[a].expect_border = false;
+    g_windows[b].expect_border = true;
+    pump(0.6);
+    check(@"active only same-app switch");
+    [g_windows[a].window makeKeyAndOrderFront:nil];
+    g_windows[a].expect_border = true;
+    g_windows[b].expect_border = false;
+    pump(0.6);
+    check(@"active only same-app return");
+    send_config(@[@"renderer=layer", @"position=auto", @"gap=3"]);
+    g_windows[a].gap = 3;
+    g_expect_pieces = 1;
+    check(@"auto layer away from screen edge");
+    [g_windows[a].window setFrameOrigin:NSMakePoint(NSMinX(NSScreen.mainScreen.frame), 150)];
+    pump(0.5);
+    g_expect_pieces = 4;
+    check(@"auto inset switches to strips");
+    [g_windows[a].window setFrameOrigin:NSMakePoint(200, 260)];
+    pump(0.5);
+    g_expect_pieces = 1;
+    check(@"auto returns to layer");
+    g_requires_focus = false;
+    send_config(@[@"renderer=cg", @"position=default", @"gap=0"]);
+    g_expect_pieces = 4;
+    g_windows[a].gap = 0;
     g_windows[b].expect_border = true;
     send_config(@[ @"active_only=off", @"inactive_color=0xff7aa2f7" ]);
     [g_windows[a].window beginSheet:sheet completionHandler:nil];
     pump(0.8);
     check(@"sheet above visible inactive border");
+    send_config(@[@"position=inside"]);
+    check(@"sheet above inside parent border");
+    send_config(@[@"position=outside"]);
     [g_windows[a].window endSheet:sheet];
     pump(0.8);
     g_window_count--;
@@ -648,6 +863,48 @@ int main(int argc, char** argv) {
     send_config(@[ @"blacklist=" ]);
     pump(0.5);
     check(@"blacklist cleared");
+
+    g_windows[b].gap = 6;
+    send_config(@[ [NSString stringWithFormat:@"apply-to=%ld", (long)g_windows[b].window.windowNumber],
+                   @"gap=6" ]);
+    check(@"pinned gap");
+    NSString* target = [NSString stringWithFormat:@"apply-to=%ld", (long)g_windows[b].window.windowNumber];
+    expect_rejected(@[@"apply-to=oops", @"width=11"]);
+    expect_rejected(@[target, @"owner-pid=1", @"gap=0"]);
+    expect_rejected(@[target, @"gap=0", @"width=nan"]);
+    expect_rejected(@[target, @"blacklist=JBSLiveTest"]);
+    expect_rejected(@[@"position=center", @"width=44"]);
+    pump(0.4);
+    check(@"invalid updates preserve pin and globals");
+    send_config(@[target, @"style=square", @"gap=6"]);
+    send_config(@[@"style=none"]);
+    g_windows[a].expect_border = g_windows[b].expect_border = false;
+    int paused = add_window(NSMakeRect(450, 270, 360, 210));
+    g_windows[paused].expect_border = false;
+    pump(0.5);
+    check(@"paused with pinned and new windows");
+    send_config(@[@"style=round"]);
+    g_windows[a].expect_border = g_windows[b].expect_border = g_windows[paused].expect_border = true;
+    check(@"resume with pins and new windows");
+    [g_windows[paused].window close];
+    g_windows[paused].window = nil;
+    send_config(@[@"position=auto"]);
+    [g_windows[a].window setFrameOrigin:NSMakePoint(NSMinX(NSScreen.mainScreen.frame), 150)];
+    pump(0.6);
+    check(@"move to left display edge");
+    [g_windows[a].window setFrameOrigin:NSMakePoint(180, 150)];
+    pump(0.6);
+    check(@"move away from display edge");
+    send_config(@[@"position=default"]);
+    g_windows[a].gap = 2.5;
+    send_config(@[ @"gap=2.5" ]);
+    check(@"pinned gap survives global update");
+    g_windows[b].gap = 2.5;
+    send_config(@[ [NSString stringWithFormat:@"reset-override=%ld", (long)g_windows[b].window.windowNumber] ]);
+    check(@"reset gap follows global setting");
+    g_windows[a].gap = g_windows[b].gap = 0;
+    send_config(@[ @"gap=-2" ]);
+    check(@"negative gap clamps to zero");
 
     // Per window override
     g_expect_pieces = 4;

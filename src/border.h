@@ -11,6 +11,7 @@
 #include <pthread.h>
 #include "misc/helpers.h"
 #include "misc/window.h"
+#include "misc/placement.h"
 #include "misc/drawing.h"
 #include "animation.h"
 #include "hashtable.h"
@@ -42,6 +43,9 @@ struct color_style {
 };
 
 struct settings {
+  bool paused;
+  enum border_position position;
+  int owner_pid;
   bool reset_override;
   uint32_t apply_to;
 
@@ -50,6 +54,7 @@ struct settings {
   struct color_style background;
 
   float border_width;
+  float border_gap;
   char border_style;
   bool hidpi;
   bool show_background;
@@ -81,7 +86,8 @@ static inline bool color_style_is_invisible(const struct color_style* style) {
 }
 
 static inline bool border_inactive_is_invisible(const struct settings* settings) {
-  if (settings->show_background && settings->border_order != BORDER_ORDER_ABOVE) {
+  if (settings->position != POSITION_INSIDE && settings->show_background
+      && settings->border_order != BORDER_ORDER_ABOVE) {
     return false;
   }
   return color_style_is_invisible(&settings->inactive_window);
@@ -93,7 +99,7 @@ static inline bool border_inactive_is_invisible(const struct settings* settings)
 // seen (or do not exist), otherwise the borders of windows behind the focused
 // window would be drawn on top of it. Fall back to CoreGraphics in that case.
 static inline bool settings_layer_allowed(const struct settings* settings) {
-  if (settings->force_cg) return false;
+  if (settings->force_cg || settings->position == POSITION_INSIDE) return false;
   if (settings->active_only) return true;
   if (settings->show_background
       && settings->border_order != BORDER_ORDER_ABOVE) {
@@ -136,6 +142,7 @@ struct border {
   bool tags_applied;
   bool applied_sticky;
   uint64_t applied_sid;
+  uint64_t migration_generation;
 
   uint64_t sid;
   int num_pieces;
@@ -150,6 +157,8 @@ struct border {
   CGRect frame;
   CGRect target_bounds;
   CGRect drawing_bounds;
+  unsigned inset_edges;
+  CGFloat auto_clearance;
 
   struct nine_slice_cache nine_slice;
 

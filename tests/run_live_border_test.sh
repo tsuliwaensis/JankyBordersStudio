@@ -18,7 +18,7 @@ clang -O2 -std=c99 "$namespace" src/*.c src/layer.m \
     -framework ApplicationServices -framework CoreVideo -framework QuartzCore \
     -F/System/Library/PrivateFrameworks -framework SkyLight -o "$work/test-engine"
 clang -O2 -fobjc-arc "$namespace" tests/live_border_test.m src/mach.c \
-    -framework AppKit -o "$work/JBSLiveTest"
+    -framework AppKit -F/System/Library/PrivateFrameworks -framework SkyLight -o "$work/JBSLiveTest"
 "$work/test-engine" --start-only width=8 inactive_color=0xff7aa2f7 ax_focus=off whitelist=JBSLiveTest &
 daemon_pid=$!
-"$work/JBSLiveTest" "$daemon_pid" "$work/test-engine" strips
+"$work/JBSLiveTest" "$daemon_pid" "$work/test-engine" strips "$@"

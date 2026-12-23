@@ -180,6 +180,7 @@ final class JankyBordersTests: XCTestCase {
             style: .uniform,
             order: .above,
             width: 6.0,
+            gap: 3.25,
             hidpi: true,
             renderer: .layer,
             activeOnly: true,
@@ -204,6 +205,7 @@ final class JankyBordersTests: XCTestCase {
         XCTAssertEqual(parsed?.style, .uniform)
         XCTAssertEqual(parsed?.order, .above)
         XCTAssertEqual(parsed?.width, 6.0)
+        XCTAssertEqual(parsed?.gap, 3.25)
         XCTAssertEqual(parsed?.hidpi, true)
         XCTAssertEqual(parsed?.renderer, .layer)
         XCTAssertEqual(parsed?.activeOnly, true)
@@ -214,6 +216,83 @@ final class JankyBordersTests: XCTestCase {
         XCTAssertEqual(parsed?.backgroundEnabled, true)
         XCTAssertEqual(parsed?.blacklist, ["Finder", "System Settings"])
         XCTAssertEqual(parsed?.whitelist, ["Ghostty"])
+    }
+
+    func testPauseAndAutomaticPlacementRoundTrip() throws {
+        let legacy = try JSONDecoder().decode(BordersConfiguration.self, from: Data("{}".utf8))
+        XCTAssertFalse(legacy.paused)
+        XCTAssertEqual(legacy.position, .outside)
+        var config = BordersConfiguration(style: .square, gap: 3)
+        config.paused = true
+        config.position = .automatic
+        let saved = try JSONEncoder().encode(config)
+        XCTAssertEqual(try JSONDecoder().decode(BordersConfiguration.self, from: saved), config)
+        var imported = try XCTUnwrap(BordersConfiguration.parseBordersrc(config.bordersrcContent()))
+        XCTAssertTrue(imported.paused)
+        XCTAssertEqual(imported.position, .automatic)
+        XCTAssertEqual(imported.style, .square)
+        imported.paused = false
+        imported.position = .outside
+        XCTAssertTrue(imported.cliArguments().contains("style=square"))
+        XCTAssertTrue(imported.cliArguments().contains("position=default"))
+        XCTAssertFalse(imported.cliArguments().contains("style=none"))
+        XCTAssertNil(BordersConfiguration.parseBordersrc("style=rounded order=apple width=nan"))
+    }
+
+    func testPlacementMigrationAndAliases() throws {
+        for (flag, expected) in [(true, BorderPositionOption.automatic), (false, .outside)] {
+            let data = Data(#"{"autoPosition":\#(flag)}"#.utf8)
+            XCTAssertEqual(try JSONDecoder().decode(BordersConfiguration.self, from: data).position, expected)
+        }
+        for alias in ["outside", "default"] {
+            XCTAssertEqual(BordersConfiguration.parseBordersrc("position=\(alias)")?.position, .outside)
+        }
+        XCTAssertNil(BordersConfiguration.parseBordersrc("position=center"))
+        XCTAssertEqual(BorderPositionOption.allCases.map(\.title), ["Outside", "Inside", "Automatic"])
+    }
+
+    func testInsidePreservesPreferredSettings() throws {
+        var config = BordersConfiguration(position: .inside, gap: 3.5, renderer: .layer, activeOnly: true)
+        config.backgroundEnabled = true
+        XCTAssertEqual(config.effectiveOrder, .above)
+        XCTAssertFalse(config.layerRendererEffective)
+        XCTAssertTrue(config.cliArguments().contains("position=inside"))
+        XCTAssertTrue(config.cliArguments().contains("order=below"))
+        let saved = try JSONEncoder().encode(config)
+        XCTAssertEqual(try JSONDecoder().decode(BordersConfiguration.self, from: saved), config)
+        var imported = try XCTUnwrap(BordersConfiguration.parseBordersrc(config.bordersrcContent()))
+        XCTAssertEqual(imported.position, .inside)
+        XCTAssertEqual(imported.gap, 3.5)
+        XCTAssertTrue(imported.backgroundEnabled)
+        imported.position = .outside
+        XCTAssertEqual(imported.effectiveOrder, .below)
+        XCTAssertTrue(imported.layerRendererEffective)
+    }
+
+    func testGapDefaultsAndPersistence() throws {
+        let old = try JSONDecoder().decode(BordersConfiguration.self, from: Data("{}".utf8))
+        XCTAssertEqual(old.gap, 0)
+        XCTAssertTrue(old.cliArguments().contains("gap=0.0"))
+        XCTAssertEqual(BordersConfiguration.parseBordersrc("width=4")?.gap, 0)
+        XCTAssertEqual(BordersConfiguration.parseBordersrc("gap=-5")?.gap, 0)
+        XCTAssertNil(BordersConfiguration.parseBordersrc("gap=NaN gap=inf gap=3pt"))
+        let config = try XCTUnwrap(BordersConfiguration.parseBordersrc("gap=3.25"))
+        XCTAssertTrue(config.cliArguments().contains("gap=3.25"))
+        let saved = try JSONEncoder().encode(config)
+        XCTAssertEqual(try JSONDecoder().decode(BordersConfiguration.self, from: saved).gap, 3.25)
+    }
+
+    func testWindowGapCanOverrideWithZeroOrInherit() throws {
+        var pin = WindowOverrideConfig(wid: 12, appName: "Test", windowTitle: "",
+            overrideActiveColor: false, activeColor: ColorStyleConfig(), inactiveColor: ColorStyleConfig(),
+            overrideWidth: false, width: 5, overrideStyle: false, style: .round, overrideOrder: false, order: .below)
+        let inherited = try JSONEncoder().encode(pin)
+        XCTAssertEqual(try JSONDecoder().decode(WindowOverrideConfig.self, from: inherited).cliArguments(), ["apply-to=12"])
+        pin.gap = 0
+        let saved = try JSONEncoder().encode(pin)
+        XCTAssertEqual(try JSONDecoder().decode(WindowOverrideConfig.self, from: saved).cliArguments(), ["apply-to=12", "gap=0.0"])
+        pin.gap = 2.5
+        XCTAssertEqual(pin.cliArguments(), ["apply-to=12", "gap=2.5"])
     }
 
     func testLayerRendererOnlyEffectiveWithInvisibleInactiveBorders() {

@@ -22,6 +22,7 @@ struct layer_style {
   struct color_style background;
   bool show_background;
   float border_width;
+  float border_gap;
   float corner_radius;
   float inner_radius;
   float outer_offset;

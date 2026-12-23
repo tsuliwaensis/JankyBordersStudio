@@ -173,7 +173,26 @@ static inline CGPathRef drawing_create_rect_path(CGRect rect, float inset) {
 }
 
 static inline CGPathRef drawing_create_rounded_rect_path(CGRect rect, float border_radius) {
+  if (border_radius == 0.f) return CGPathCreateWithRect(rect, NULL);
   return CGPathCreateWithRoundedRect(rect, border_radius, border_radius, NULL);
+}
+
+// With a gap, every style uses an outline. Offset the stroke's centre by
+// half its width as well, leaving the full gap clear at its inner edge.
+// Keep the window's original path for the optional background fill.
+static inline void drawing_prepare_gap(CGContextRef context, CGRect frame,
+                                       CGRect* bounds, float* radius,
+                                       float gap, float width, bool glow) {
+  if (gap <= 0.f) return;
+  if (glow) {
+    CGRect hole = CGRectInset(*bounds, -gap, -gap);
+    CGPathRef clip = drawing_create_rounded_rect_path(hole, *radius > 0 ? *radius + gap : 0);
+    drawing_clip_between_rect_and_path(context, frame, clip);
+    CGPathRelease(clip);
+  }
+  float outset = gap + width / 2.f;
+  *bounds = CGRectInset(*bounds, -outset, -outset);
+  if (*radius > 0.f) *radius += outset;
 }
 
 static inline void drawing_add_rect_with_inset(CGContextRef context, CGRect rect, float inset) {
@@ -323,6 +342,7 @@ static inline CGGradientRef drawing_create_gradient(const struct gradient* gradi
 struct nine_slice {
   uint32_t color;
   float border_width;
+  float border_gap;
   float outer_offset;
   float corner_radius;
   float inner_radius;
@@ -333,6 +353,7 @@ struct nine_slice {
 static inline bool drawing_nine_slice_equal(const struct nine_slice* a, const struct nine_slice* b) {
   return a->color         == b->color
       && a->border_width  == b->border_width
+      && a->border_gap    == b->border_gap
       && a->outer_offset  == b->outer_offset
       && a->corner_radius == b->corner_radius
       && a->inner_radius  == b->inner_radius
@@ -362,20 +383,12 @@ static inline void drawing_draw_round_solid(CGContextRef context, CGRect frame, 
   drawing_clip_between_rect_and_path(context, frame, inner_clip_path);
   CFRelease(inner_clip_path);
 
-  if (ns->uniform) {
-    drawing_draw_rounded_rect_with_inset(context,
-                                         bounds,
-                                         ns->corner_radius,
-                                         true,
-                                         NULL,
-                                         0.f              );
+  float radius = ns->corner_radius;
+  drawing_prepare_gap(context, frame, &bounds, &radius, ns->border_gap, ns->border_width, false);
+  if (ns->uniform && ns->border_gap == 0.f) {
+    drawing_draw_rounded_rect_with_inset(context, bounds, radius, true, NULL, 0.f);
   }
-  drawing_draw_rounded_rect_with_inset(context,
-                                       bounds,
-                                       ns->corner_radius,
-                                       false,
-                                       NULL,
-                                       0.f              );
+  drawing_draw_rounded_rect_with_inset(context, bounds, radius, false, NULL, 0.f);
   CGContextRestoreGState(context);
 }
 

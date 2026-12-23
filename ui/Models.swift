@@ -335,8 +335,8 @@ enum BorderStyleOption: String, CaseIterable, Codable, Identifiable, Sendable {
     var subtitle: String {
         switch self {
         case .round: return "Matches each macOS window's native corner radius"
-        case .uniform: return "Consistent 9pt rounded corners with inner corner fill"
-        case .square: return "Crisp 90° corners (insets over window rounding when Above & thick)"
+        case .uniform: return "Consistent 9pt corners with inner fill at zero gap"
+        case .square: return "Sharp 90° corners, even on rounded windows"
         }
     }
 
@@ -348,12 +348,34 @@ enum BorderStyleOption: String, CaseIterable, Codable, Identifiable, Sendable {
         }
     }
 
-    static func fromPrefix(_ value: String) -> BorderStyleOption? {
-        switch value.first {
-        case "r": return .round
-        case "u": return .uniform
-        case "s": return .square
+    static func fromToken(_ value: String) -> BorderStyleOption? {
+        switch value {
+        case "round", "r": return .round
+        case "uniform", "u": return .uniform
+        case "square", "s": return .square
         default: return nil
+        }
+    }
+}
+
+enum BorderPositionOption: String, CaseIterable, Codable, Identifiable, Sendable {
+    case outside, inside, automatic = "auto"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .outside: return "Outside"
+        case .inside: return "Inside"
+        case .automatic: return "Automatic"
+        }
+    }
+
+    var subtitle: String {
+        switch self {
+        case .outside: return "Draw the border around the window. Edges at the display boundary may be clipped."
+        case .inside: return "Draw all four edges inside the window. The gap is measured inward from the window edge."
+        case .automatic: return "Move only clipped edges inside. Inset borders draw above the window without a background fill."
         }
     }
 }
@@ -406,6 +428,9 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
     var style: BorderStyleOption = .round
     var order: BorderOrderOption = .below
     var width: Double = 5.0
+    var gap: Double = 0.0
+    var paused = false
+    var position: BorderPositionOption = .outside
     var hidpi: Bool = true
     var renderer: RendererOption = .cg
     var activeOnly: Bool = false
@@ -438,7 +463,9 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
     init(
         style: BorderStyleOption = .round,
         order: BorderOrderOption = .below,
+        position: BorderPositionOption = .outside,
         width: Double = 5.0,
+        gap: Double = 0.0,
         hidpi: Bool = true,
         renderer: RendererOption = .cg,
         activeOnly: Bool = false,
@@ -466,7 +493,9 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
     ) {
         self.style = style
         self.order = order
+        self.position = position
         self.width = width
+        self.gap = gap
         self.hidpi = hidpi
         self.renderer = renderer
         self.activeOnly = activeOnly
@@ -482,7 +511,7 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
     }
 
     enum CodingKeys: String, CodingKey {
-        case style, order, width, hidpi, renderer, activeOnly, axFocus, fadeDuration
+        case style, order, width, gap, paused, position, autoPosition, hidpi, renderer, activeOnly, axFocus, fadeDuration
         case activeColor, inactiveBordersEnabled, inactiveColor
         case backgroundEnabled, backgroundColor, blacklist, whitelist
     }
@@ -493,6 +522,11 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
         style = try c.decodeIfPresent(BorderStyleOption.self, forKey: .style) ?? defaults.style
         order = try c.decodeIfPresent(BorderOrderOption.self, forKey: .order) ?? defaults.order
         width = try c.decodeIfPresent(Double.self, forKey: .width) ?? defaults.width
+        paused = try c.decodeIfPresent(Bool.self, forKey: .paused) ?? false
+        // Drafts and presets written before explicit placement used a Boolean.
+        position = try c.decodeIfPresent(BorderPositionOption.self, forKey: .position)
+            ?? (c.decodeIfPresent(Bool.self, forKey: .autoPosition) == true ? .automatic : .outside)
+        gap = max(0, try c.decodeIfPresent(Double.self, forKey: .gap) ?? defaults.gap)
         hidpi = try c.decodeIfPresent(Bool.self, forKey: .hidpi) ?? defaults.hidpi
         renderer = try c.decodeIfPresent(RendererOption.self, forKey: .renderer) ?? defaults.renderer
         activeOnly = try c.decodeIfPresent(Bool.self, forKey: .activeOnly) ?? defaults.activeOnly
@@ -527,6 +561,9 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
         try c.encode(style, forKey: .style)
         try c.encode(order, forKey: .order)
         try c.encode(width, forKey: .width)
+        try c.encode(gap, forKey: .gap)
+        try c.encode(paused, forKey: .paused)
+        try c.encode(position, forKey: .position)
         try c.encode(hidpi, forKey: .hidpi)
         try c.encode(renderer, forKey: .renderer)
         try c.encode(activeOnly, forKey: .activeOnly)
@@ -547,10 +584,13 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
             : ColorStyleConfig(mode: .solid, glow: false, solidColor: .transparent)
     }
 
+    // Retain the requested order when Inside temporarily overrides it.
+    var effectiveOrder: BorderOrderOption { position == .inside ? .above : order }
+
     /// Mirrors `settings_layer_allowed` in src/border.h: the daemon only uses
     /// CoreAnimation layer windows while inactive borders cannot be seen.
     var layerRendererEffective: Bool {
-        guard renderer == .layer else { return false }
+        guard renderer == .layer, position != .inside else { return false }
         if activeOnly { return true }
         if backgroundEnabled && order == .below && backgroundColor.firstColor.alpha > 0 {
             return false
@@ -567,8 +607,13 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
     func cliArguments() -> [String] {
         var args: [String] = []
         args.append("style=\(style.rawValue)")
+        // Keep the selected shape in a paused configuration for Resume.
+        if paused { args.append("style=none") }
+        // Keep Outside compatible with configurations generated before Inside.
+        args.append(position == .outside ? "position=default" : "position=\(position.rawValue)")
         args.append("order=\(order.rawValue)")
         args.append(String(format: "width=%.1f", width))
+        args.append("gap=\(gap)")
         args.append("hidpi=\(hidpi ? "on" : "off")")
         args.append("renderer=\(renderer.rawValue)")
         args.append("active_only=\(activeOnly ? "on" : "off")")
@@ -687,17 +732,34 @@ struct BordersConfiguration: Codable, Equatable, Sendable {
                 }
             } else if token.hasPrefix("style=") {
                 let val = String(token.dropFirst("style=".count))
-                if let parsed = BorderStyleOption.fromPrefix(val) {
+                if val == "none" || val == "n" {
+                    config.paused = true
+                    matchedAny = true
+                } else if let parsed = BorderStyleOption.fromToken(val) {
                     config.style = parsed
+                    config.paused = false
                     matchedAny = true
                 }
+            } else if token.hasPrefix("position=") {
+                let value = String(token.dropFirst("position=".count))
+                guard let position = BorderPositionOption(rawValue: value == "default" ? "outside" : value) else { continue }
+                config.position = position
+                matchedAny = true
             } else if token.hasPrefix("order=") {
-                let val = String(token.dropFirst("order=".count))
-                config.order = val.hasPrefix("a") ? .above : .below
+                switch token.dropFirst("order=".count) {
+                case "above", "a": config.order = .above
+                case "below", "b": config.order = .below
+                default: continue
+                }
                 matchedAny = true
             } else if token.hasPrefix("width=") {
-                if let w = Double(token.dropFirst("width=".count)) {
+                if let w = Double(token.dropFirst("width=".count)), Float(w).isFinite, w > 0 {
                     config.width = max(0.5, min(64.0, w))
+                    matchedAny = true
+                }
+            } else if token.hasPrefix("gap=") {
+                if let value = Double(token.dropFirst("gap=".count)), Float(value).isFinite {
+                    config.gap = max(0, value)
                     matchedAny = true
                 }
             } else if token == "hidpi=on" || token == "hidpi=off" {
@@ -820,6 +882,7 @@ struct WindowOverrideConfig: Identifiable, Codable, Equatable, Sendable {
     var inactiveColor: ColorStyleConfig
     var overrideWidth: Bool
     var width: Double
+    var gap: Double? // nil inherits the global gap, zero explicitly removes it
     var overrideStyle: Bool
     var style: BorderStyleOption
     var overrideOrder: Bool
@@ -838,6 +901,7 @@ struct WindowOverrideConfig: Identifiable, Codable, Equatable, Sendable {
         inactiveColor: ColorStyleConfig,
         overrideWidth: Bool,
         width: Double,
+        gap: Double? = nil,
         overrideStyle: Bool,
         style: BorderStyleOption,
         overrideOrder: Bool,
@@ -853,6 +917,7 @@ struct WindowOverrideConfig: Identifiable, Codable, Equatable, Sendable {
         self.inactiveColor = inactiveColor
         self.overrideWidth = overrideWidth
         self.width = width
+        self.gap = gap
         self.overrideStyle = overrideStyle
         self.style = style
         self.overrideOrder = overrideOrder
@@ -862,7 +927,7 @@ struct WindowOverrideConfig: Identifiable, Codable, Equatable, Sendable {
     enum CodingKeys: String, CodingKey {
         case wid, ownerPID, ownerStarted, appName, windowTitle, overrideActiveColor, activeColor
         case overrideInactiveColor, inactiveBordersEnabled, inactiveColor
-        case overrideWidth, width, overrideStyle, style, overrideOrder, order
+        case overrideWidth, width, gap, overrideStyle, style, overrideOrder, order
     }
 
     init(from decoder: Decoder) throws {
@@ -879,6 +944,7 @@ struct WindowOverrideConfig: Identifiable, Codable, Equatable, Sendable {
         inactiveColor = try c.decode(ColorStyleConfig.self, forKey: .inactiveColor)
         overrideWidth = try c.decode(Bool.self, forKey: .overrideWidth)
         width = try c.decode(Double.self, forKey: .width)
+        gap = try c.decodeIfPresent(Double.self, forKey: .gap)
         overrideStyle = try c.decode(Bool.self, forKey: .overrideStyle)
         style = try c.decode(BorderStyleOption.self, forKey: .style)
         overrideOrder = try c.decode(Bool.self, forKey: .overrideOrder)
@@ -896,6 +962,7 @@ struct WindowOverrideConfig: Identifiable, Codable, Equatable, Sendable {
         if overrideWidth {
             args.append(String(format: "width=%.1f", width))
         }
+        if let gap { args.append("gap=\(gap)") }
         if overrideStyle {
             args.append("style=\(style.rawValue)")
         }

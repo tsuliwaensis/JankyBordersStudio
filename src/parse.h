@@ -27,5 +27,6 @@ struct pinned_settings {
 };
 extern unsigned filter_revision;
 uint32_t settings_delta(const struct settings* old, const struct settings* next, bool filters_changed);
+unsigned pinned_fields(const char* argument);
 void parse_pinned_field(struct pinned_settings* pin, char* argument);
 struct settings resolve_pin(const struct settings* global, const struct pinned_settings* pin);

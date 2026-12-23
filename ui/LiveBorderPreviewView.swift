@@ -58,11 +58,11 @@ struct LiveBorderPreviewView: View {
             }
             .padding(.horizontal, 28)
             .padding(.top, 18)
-            .padding(.bottom, 42)
+            .padding(.bottom, 58)
 
             // Floating Preview Action & Telemetry Bar
             HStack(spacing: 8) {
-                PreviewPillBadge(icon: "squareshape", text: cfg.style.title)
+                PreviewPillBadge(icon: cfg.paused ? "pause.circle" : "squareshape", text: cfg.paused ? "Paused" : cfg.style.title)
                 PreviewPillBadge(icon: "ruler", text: String(format: "%.1fpt", cfg.width))
                 PreviewPillBadge(icon: "square.3.layers.3d", text: cfg.layerRendererEffective ? "CALayer" : "CoreGraphics")
                 if cfg.fadeDuration > 0 {
@@ -172,6 +172,7 @@ private struct PreviewMiniWindow: View {
     }
 
     private var shouldDrawBorder: Bool {
+        if config.paused { return false }
         if config.activeOnly {
             return isFocused
         }
@@ -183,6 +184,13 @@ private struct PreviewMiniWindow: View {
 
     var body: some View {
         let visualWidth = min(14.0, max(1.5, config.width * 0.85))
+        // Fit the outward stroke and gap between the two preview windows.
+        let visualGap = min(10.0, config.gap * 0.85)
+        let scale = config.gap > 0 ? min(1, 12 / (visualWidth + visualGap)) : 1
+        let width = visualWidth * scale
+        let inside = config.position == .inside
+        let distance = visualGap * scale + width / 2
+        let outset = inside ? -distance : (config.gap > 0 ? distance : 0)
         ZStack {
             // Window body
             VStack(spacing: 0) {
@@ -233,7 +241,7 @@ private struct PreviewMiniWindow: View {
             .background(
                 ZStack {
                     Color(nsColor: colorScheme == .dark ? NSColor(white: 0.15, alpha: 0.94) : NSColor(white: 0.99, alpha: 0.95))
-                    if config.backgroundEnabled && config.order == .below {
+                    if !config.paused && config.backgroundEnabled && config.effectiveOrder == .below {
                         config.backgroundColor.solidColor.swiftUIColor
                     }
                 }
@@ -247,10 +255,12 @@ private struct PreviewMiniWindow: View {
                     inactiveStyle: config.effectiveInactiveColor,
                     activeStyle: config.activeColor,
                     t: config.activeOnly ? 1.0 : focusLevel,
-                    strokeWidth: visualWidth,
-                    cornerRadius: windowCornerRadius
+                    strokeWidth: width,
+                    cornerRadius: windowCornerRadius == 0 ? 0 : max(0, windowCornerRadius + outset),
+                    inside: inside,
+                    hasGap: config.gap > 0
                 )
-                .padding(-visualWidth / 2.0)
+                .padding(-(outset + width / 2))
             }
         }
         .contentShape(Rectangle())
@@ -263,6 +273,8 @@ private struct PreviewBorderStrokeCanvas: View {
     let t: Double
     let strokeWidth: CGFloat
     let cornerRadius: CGFloat
+    let inside: Bool
+    let hasGap: Bool
 
     private var glowStrength: Double {
         (inactiveStyle.glow ? (1.0 - t) : 0.0) + (activeStyle.glow ? t : 0.0)
@@ -335,6 +347,26 @@ private struct PreviewBorderStrokeCanvas: View {
             color: glowStrength > 0.01 ? dominantGlowColor.opacity(0.75 * glowStrength) : .clear,
             radius: glowStrength > 0.01 ? 9.0 : 0.0
         )
+        .clipShape(GlowClip(width: strokeWidth, radius: cornerRadius, inside: inside, hasGap: hasGap),
+                   style: FillStyle(eoFill: true))
+    }
+
+    // Match the renderer’s clear gap and the unpainted center of an inset stroke.
+    private struct GlowClip: Shape {
+        let width: CGFloat
+        let radius: CGFloat
+        let inside: Bool
+        let hasGap: Bool
+
+        func path(in rect: CGRect) -> Path {
+            var path = Path(inside && hasGap ? rect : rect.insetBy(dx: -32, dy: -32))
+            if hasGap || inside {
+                path.addRoundedRect(in: rect.insetBy(dx: width, dy: width),
+                                    cornerSize: CGSize(width: max(0, radius - width / 2),
+                                                       height: max(0, radius - width / 2)))
+            }
+            return path
+        }
     }
 
     private static func expandedSides(_ cfg: ColorStyleConfig) -> [ARGBColor] {

@@ -123,7 +123,8 @@ static inline void execute_config_file(const char* name, const char* filename) {
 }
 
 static inline CFArrayRef cfarray_of_cfnumbers(const void* values, size_t size, CFIndex count, CFNumberType type) {
-  if (count <= 0) return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
+  if (count < 0 || (count && (!values || !size || (size_t)count > SIZE_MAX / size))) return NULL;
+  if (count == 0) return CFArrayCreate(NULL, NULL, 0, &kCFTypeArrayCallBacks);
 
   CFNumberRef local[16];
   CFNumberRef* numbers = count <= 16 ? local : calloc((size_t)count, sizeof(*numbers));

@@ -38,3 +38,5 @@ void windows_recreate_all_borders(struct table* windows);
 
 void windows_resolve_pin(struct border* border);
 void windows_forget_pin(uint32_t wid);
+
+void windows_cancel_focus_retry(void);
