@@ -466,12 +466,55 @@ struct AboutStudioView: View {
     }
 }
 
+struct MergedPullRequest: Identifiable {
+    let number: Int
+    let title: String
+
+    var id: Int { number }
+    var url: URL { URL(string: "https://github.com/FelixKratz/JankyBorders/pull/\(number)")! }
+
+    static let all: [MergedPullRequest] = [
+        .init(number: 191, title: "fix: memory leak from unreleased CGContext on resize and orphaned borders"),
+        .init(number: 195, title: "Fix undefined behavior and unsafe fallback paths in events and drawings"),
+        .init(number: 196, title: "Add an active-only border mode"),
+        .init(number: 203, title: "[Feature] Add combined glow-gradient border style"),
+        .init(number: 204, title: "fix(border): debounce border redraws adaptively to prevent flicker without lag"),
+        .init(number: 205, title: "Harden IPC/event input handling against memory-safety bugs"),
+        .init(number: 206, title: "add a way to specify the colors of all borders"),
+        .init(number: 208, title: "perf: use CAContext nine-slice borders instead of a redrawn backing store"),
+        .init(number: 210, title: "fix mission control bug in macos 27"),
+        .init(number: 211, title: "add fade_duration option to fade border colors on focus change"),
+        .init(number: 212, title: "Fix order=above border flicker in Firefox"),
+        .init(number: 215, title: "Reduce CoreGraphics backing-store memory with border strips"),
+        .init(number: 216, title: "Preserve native square window corners"),
+        .init(number: 217, title: "Add a transparent gap between windows and borders"),
+        .init(number: 219, title: "Validate Mach messages before reading the out-of-line descriptor")
+    ]
+}
+
+struct MergedPullRequestsView: View {
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                ForEach(MergedPullRequest.all) { pullRequest in
+                    Link("#\(pullRequest.number) \(pullRequest.title)", destination: pullRequest.url)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Link("Qeesung's Fork", destination: URL(string: "https://github.com/qeesung/JankyBorders")!)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .padding(20)
+        }
+    }
+}
+
 @MainActor
 final class HelpWindowController {
     static let shared = HelpWindowController()
 
     private var aboutWindow: NSWindow?
     private var licenseWindow: NSWindow?
+    private var mergedPullRequestsWindow: NSWindow?
 
     private init() {}
 
@@ -497,6 +540,18 @@ final class HelpWindowController {
         return window
     }
 
+    static func makeMergedPullRequestsWindow() -> NSWindow {
+        let hostingController = NSHostingController(rootView: MergedPullRequestsView())
+        let window = NSWindow(contentViewController: hostingController)
+        window.title = "PRs Merged"
+        window.styleMask = [.titled, .closable, .resizable, .miniaturizable]
+        window.isExcludedFromWindowsMenu = true
+        window.isReleasedWhenClosed = false
+        window.setContentSize(NSSize(width: 640, height: 520))
+        window.minSize = NSSize(width: 380, height: 250)
+        return window
+    }
+
     func showAboutWindow() {
         NSApp.setActivationPolicy(.regular)
         let isNew = (aboutWindow == nil)
@@ -514,6 +569,18 @@ final class HelpWindowController {
         let isNew = (licenseWindow == nil)
         let window = licenseWindow ?? Self.makeLicenseWindow()
         licenseWindow = window
+        if isNew {
+            window.center()
+        }
+        window.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    func showMergedPullRequestsWindow() {
+        NSApp.setActivationPolicy(.regular)
+        let isNew = (mergedPullRequestsWindow == nil)
+        let window = mergedPullRequestsWindow ?? Self.makeMergedPullRequestsWindow()
+        mergedPullRequestsWindow = window
         if isNew {
             window.center()
         }
@@ -563,6 +630,9 @@ struct JankyBordersStudioApp: App {
             }
             CommandGroup(replacing: .newItem) {}
             CommandGroup(replacing: .help) {
+                Button("PRs Merged") {
+                    HelpWindowController.shared.showMergedPullRequestsWindow()
+                }
                 Button("GPL 3.0 License") {
                     HelpWindowController.shared.showLicenseWindow()
                 }

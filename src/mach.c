@@ -59,6 +59,7 @@ bool mach_send_message(mach_port_t port, void* message, uint32_t len) {
 }
 
 void mach_message_callback(CFMachPortRef port, void* data, CFIndex size, void* context) {
+  if (!mach_message_has_header(data, size)) return;
   struct mach_server* mach_server = context;
   struct mach_message* message = data;
   if (mach_message_has_payload(message, size)) {

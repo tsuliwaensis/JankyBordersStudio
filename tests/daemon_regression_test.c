@@ -1,9 +1,58 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // Exercise the daemon's actual command path without connecting to a service.
 #include <assert.h>
+#include "../src/mach.h"
+
+// Synthetic messages own no Mach rights or VM buffers. Count cleanup calls
+// instead of passing their stack-backed descriptors to the kernel.
+static int destroyed_messages;
+static void capture_destroy(mach_msg_header_t* header) {
+  assert(header);
+  ++destroyed_messages;
+}
+
+#define mach_msg_destroy capture_destroy
+#include "../src/mach.c"
 #define main daemon_entry
 #include "../src/main.c"
 #undef main
+#undef mach_msg_destroy
+
+static int delivered_messages;
+static MACH_HANDLER(capture_command) {
+  assert(len == sizeof("width=5") && !memcmp(message, "width=5", len));
+  ++delivered_messages;
+}
+
+static void check_mach_callbacks(void) {
+  struct mach_server server = { .handler = capture_command };
+  mach_msg_header_t header = { .msgh_size = sizeof(header) };
+  CFMachPortCallBack callbacks[] = { mach_message_callback, yabai_message };
+  for (size_t i = 0; i < 2; ++i) {
+    void* context = i == 0 ? (void*)&server : (void*)&g_windows;
+    destroyed_messages = 0;
+    callbacks[i](NULL, NULL, sizeof(header), context);
+    callbacks[i](NULL, &header, -1, context);
+    callbacks[i](NULL, &header, sizeof(header) - 1, context);
+    assert(destroyed_messages == 0);
+    callbacks[i](NULL, &header, sizeof(header), context);
+    assert(destroyed_messages == 1 && delivered_messages == 0);
+  }
+
+  char payload[] = "width=5";
+  struct mach_message command = {
+    .header = { .msgh_size = sizeof(command), .msgh_bits = MACH_MSGH_BITS_COMPLEX },
+    .msgh_descriptor_count = 1,
+    .descriptor = { .type = MACH_MSG_OOL_DESCRIPTOR, .address = payload, .size = sizeof(payload) }
+  };
+  destroyed_messages = 0;
+  command.header.msgh_bits = 0;
+  mach_message_callback(NULL, &command, sizeof(command), &server);
+  assert(destroyed_messages == 1 && delivered_messages == 0);
+  command.header.msgh_bits = MACH_MSGH_BITS_COMPLEX;
+  mach_message_callback(NULL, &command, sizeof(command), &server);
+  assert(destroyed_messages == 2 && delivered_messages == 1);
+}
 
 static int observed_count;
 static CGError capture_ids(int cid, uint32_t* ids, int count) {
@@ -182,6 +231,7 @@ static void check_codec(void) {
 int main(void) {
   table_init(&g_windows, 8, hash_windows, cmp_windows);
   table_init(&g_window_pins, 8, hash_windows, cmp_windows);
+  check_mach_callbacks();
   check_codec();
   check_recovery();
   check_close_during_proxy();

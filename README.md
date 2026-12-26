@@ -18,6 +18,7 @@ JankyBorders Studio is a front-end and fork of Felix Kratz's [JankyBorders](http
 - [#215 Reduce CoreGraphics backing-store memory with border strips](https://github.com/FelixKratz/JankyBorders/pull/215)
 - [#216 Preserve native square window corners](https://github.com/FelixKratz/JankyBorders/pull/216)
 - [#217 Add a transparent gap between windows and borders](https://github.com/FelixKratz/JankyBorders/pull/217)
+- [#219 Validate Mach messages before reading the out-of-line descriptor](https://github.com/FelixKratz/JankyBorders/pull/219)
 
 ---
 
@@ -306,7 +307,7 @@ The following fixes, enhancements, and features from [qeesung/JankyBorders](http
 
 ## Summary of Merged Pull Requests & Technical Reconciliations
 
-This repository merges 14 upstream pull requests onto `JankyBorders` (base commit `a7297ca7d1933f3a30b12e8f10750e8d84eeee1e`) in `src/`:
+This repository merges 15 upstream pull requests onto `JankyBorders` (base commit `a7297ca7d1933f3a30b12e8f10750e8d84eeee1e`) in `src/`:
 
 | PR | Branch / Topic | Source Commit | Base Version | Key Changes Merged |
 | :--- | :--- | :--- | :--- | :--- |
@@ -324,6 +325,7 @@ This repository merges 14 upstream pull requests onto `JankyBorders` (base commi
 | [**PR-215**](https://github.com/FelixKratz/JankyBorders/pull/215) | CoreGraphics border strips | `bb6b8c8` | `v1.9.0` | Allocates backing stores around the edges of eligible windows and releases each graphics context after drawing. |
 | [**PR-216**](https://github.com/FelixKratz/JankyBorders/pull/216) | Native square window corners | `1686526` | `v1.9.0` | Preserves a reported zero corner radius for `style=round`, with a 9-point fallback when the radius is unavailable. |
 | [**PR-217**](https://github.com/FelixKratz/JankyBorders/pull/217) | Transparent border gap | `dac3283` | `v1.9.0` | Adds `gap=<float>` for all corner styles. Studio exposes it in Style & Motion, the live preview, presets and window overrides. |
+| [**PR-219**](https://github.com/FelixKratz/JankyBorders/pull/219) | Mach message validation | [`b2976b6`](https://github.com/FelixKratz/JankyBorders/commit/b2976b668c3f131ccad0c5f63f8ea44408e5d3b4) | `v1.9.0` | Rejects missing or truncated headers before processing or cleaning up command and yabai messages. |
 
 ### Technical Reconciliations & Conflict Resolutions
 
@@ -347,6 +349,8 @@ This repository merges 14 upstream pull requests onto `JankyBorders` (base commi
 
 8. **Transparent spacing (PR-217).** CoreGraphics and CoreAnimation use the same stroke geometry. Rounded outlines expand with the gap, while square corners, including native zero-radius corners from PR-216, stay square. Glow stays outside the gap. At `gap=0`, the original corner fills and thick square border behavior are preserved.
 
+9. **Mach message validation (PR-219).** Both receivers check for a complete Mach header before calling `mach_msg_destroy`. Studio retains its stricter payload checks. The received and declared sizes must match the expected message structure, the complex flag must be set, and exactly one out-of-line descriptor must point to a nonempty buffer. Messages with a complete header but an invalid payload still go through cleanup without reaching the handler.
+
 ---
 
 ## Build and test
@@ -360,7 +364,7 @@ xcodebuild -project JankyBordersStudio.xcodeproj -scheme 'JankyBorders Studio' -
 
 XCTest runs the C parser suite alongside Swift tests for configuration ownership, Bash argument round-tripping, daemon discovery, bundle filters, and login-agent recovery. Migration coverage includes a temporary launchd job and simulated registration and approval outcomes.
 
-Run the isolated daemon checks for argument decoding, notification coverage, focus and Space recovery, Mission Control, display-link shutdown and the placement comparisons, including the test-only centered stroke. The second command runs AddressSanitizer and UndefinedBehaviorSanitizer, then ThreadSanitizer on the display-link lifecycle.
+Run the isolated daemon checks for Mach message validation and cleanup, argument decoding, notification coverage, focus and Space recovery, Mission Control, display-link shutdown and the placement comparisons, including the test-only centered stroke. The second command runs AddressSanitizer and UndefinedBehaviorSanitizer, then ThreadSanitizer on the display-link lifecycle.
 
 ```sh
 ./tests/run_daemon_regressions.sh
@@ -375,7 +379,7 @@ clang -O3 -std=c99 -Wl,-dead_strip tests/border_pieces_test.c src/animation.c sr
 ./build/border_pieces_test
 ```
 
-Run the AppKit fixture in an unlocked macOS session. Leave its windows in front until the checks finish. The runner builds a temporary daemon with unique service names, limits it to the test windows, and stops it on exit. It exercises moves, resizes, focus, sheets, popover dismissal, configuration changes, pause and resume, overlapping windows, explicit and automatic placement, same-app focus changes and simulated yabai animations.
+Run the AppKit fixture in an unlocked macOS session. Leave its windows in front until the checks finish. The runner builds a temporary daemon with unique service names, limits it to the test windows, and stops it on exit. It verifies width changes through both the original Mach command port and Studio’s acknowledged update port. It also exercises moves, resizes, focus, sheets, popover dismissal, configuration changes, pause and resume, overlapping windows, explicit and automatic placement, same-app focus changes and simulated yabai animations.
 
 ```sh
 ./tests/run_live_border_test.sh
@@ -402,7 +406,7 @@ Run the optional transition test separately. It moves a temporary window to a se
 | `ui/generate_icon.swift` | CoreGraphics utility script used to render the vector app icon artwork. |
 | `ui/com.rhpt.JankyBordersStudio.daemon.v2.plist` | Bundled `SMAppService` agent for the background daemon. The previous plist is retained for migration. |
 | `src/borders-Info.plist` | Embedded `__TEXT,__info_plist` metadata for `borders` (`Janky Borders`, `com.rhpt.JankyBordersStudio.daemon`). |
-| `src/*` | Merged C99/ObjC `borders` daemon (`v1.9.0` + PRs `#191`–`#217` + macOS 27 modal, lifecycle, and safety fixes). |
+| `src/*` | Merged C99/ObjC `borders` daemon (`v1.9.0` + PRs `#191`–`#219` + macOS 27 modal, lifecycle, and safety fixes). |
 | `tests/color_style_test.c` | C unit tests (`ColorStyleTests` target) for color/glow/gradient/per-side parsing, interpolation, layer fallback, modal window filtering, focus lookup, and `apply-to` / `reset-override`. |
 | `tests/JankyBordersTests.swift` | XCTest bundle (`JankyBordersStudioTests` target) verifying Swift models, `bordersrc` round-trip serialization, daemon/process helpers, Help windows, bundled license, and executing `ColorStyleTests`. |
 | `ui/BordersrcFile.swift` | Startup-file discovery, generated-file recognition, backup, and explicit adoption. |

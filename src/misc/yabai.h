@@ -226,6 +226,7 @@ static inline void yabai_proxy_end(struct table* windows, uint32_t wid, uint32_t
 }
 
 static void yabai_message(CFMachPortRef port, void* data, CFIndex size, void* context) {
+  if (!mach_message_has_header(data, size)) return;
   struct mach_message* message = data;
   if (mach_message_has_payload(message, size)) {
     struct payload {

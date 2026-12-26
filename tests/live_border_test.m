@@ -654,6 +654,23 @@ int main(int argc, char** argv) {
     int b = add_window(NSMakeRect(900, 150, 500, 500));
     pump(1.5);
     check(@"create");
+#ifdef JB_TEST_NAMESPACE
+    // --update-only uses Studio's acknowledged port. Exercise the regular
+    // Mach command callback separately and observe the actual width change.
+    mach_port_t port = mach_get_bs_port(BS_NAME);
+    char command[] = "width=10\0";
+    if (!port || !mach_send_message(port, command, sizeof(command))) {
+      fprintf(stderr, "Could not send the isolated Mach width update.\n");
+      return 2;
+    }
+    mach_port_deallocate(mach_task_self(), port);
+    set_width(10);
+    pump(0.5);
+    check(@"Mach width update");
+    send_config(@[@"width=8"]);
+    set_width(8);
+    check(@"acknowledged width restore");
+#endif
     check_popover_dismissal(g_windows[b].window);
     send_config(@[@"position=inside", @"order=below"]);
     check_popover_dismissal(g_windows[b].window);

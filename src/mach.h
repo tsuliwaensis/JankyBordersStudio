@@ -27,6 +27,12 @@ struct mach_message {
   mach_msg_ool_descriptor_t descriptor;
 };
 
+// PR-219: even mach_msg_destroy needs a complete header. Check the signed
+// callback size before accessing any message fields or attempting cleanup.
+static inline bool mach_message_has_header(const void* data, CFIndex size) {
+  return data && size >= (CFIndex)sizeof(mach_msg_header_t);
+}
+
 // Both command and animation messages carry exactly one out-of-line buffer.
 static inline bool mach_message_has_payload(const struct mach_message* message, CFIndex size) {
   return message && size == sizeof(*message)

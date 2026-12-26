@@ -480,6 +480,18 @@ final class JankyBordersTests: XCTestCase {
         XCTAssertTrue(aboutWindow.isExcludedFromWindowsMenu)
         let licenseWindow = HelpWindowController.makeLicenseWindow()
         XCTAssertTrue(licenseWindow.isExcludedFromWindowsMenu)
+        let mergedWindow = HelpWindowController.makeMergedPullRequestsWindow()
+        XCTAssertTrue(mergedWindow.isExcludedFromWindowsMenu)
+        XCTAssertEqual(mergedWindow.title, "PRs Merged")
+    }
+
+    func testMergedPullRequestsHaveDistinctLinks() {
+        let requests = MergedPullRequest.all
+        XCTAssertEqual(requests.map(\.number), [191, 195, 196, 203, 204, 205, 206, 208, 210, 211, 212, 215, 216, 217, 219])
+        for request in requests {
+            XCTAssertFalse(request.title.isEmpty)
+            XCTAssertEqual(request.url.absoluteString, "https://github.com/FelixKratz/JankyBorders/pull/\(request.number)")
+        }
     }
 
     func testProcessStartTimeLookupForCurrentProcess() {

@@ -21,7 +21,7 @@ run_test() {
 run_test mission_control_test
 run_test animation_lifecycle_test -framework CoreVideo
 run_test placement_experiment -framework CoreGraphics
-run_test daemon_regression_test src/{animation,events,hashtable,mach,parse}.c src/layer.m "${frameworks[@]}"
+run_test daemon_regression_test src/{animation,events,hashtable,parse}.c src/layer.m "${frameworks[@]}"
 if [[ ${1:-} == --sanitize ]]; then
     flags=(-std=c99 -O1 -g -fsanitize=thread -fno-omit-frame-pointer)
     export TSAN_OPTIONS=halt_on_error=1

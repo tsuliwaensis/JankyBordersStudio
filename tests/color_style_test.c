@@ -135,15 +135,24 @@ static void test_mach_payload(void) {
   };
   assert(mach_message_has_payload(&message, sizeof(message)));
   assert(!mach_message_has_payload(&message, sizeof(message.header)));
+  assert(!mach_message_has_payload(&message, sizeof(message) - 1));
+  message.header.msgh_size = sizeof(message.header);
+  assert(!mach_message_has_payload(&message, sizeof(message)));
+  message.header.msgh_size = sizeof(message);
   message.header.msgh_bits = 0;
   assert(!mach_message_has_payload(&message, sizeof(message)));
   message.header.msgh_bits = MACH_MSGH_BITS_COMPLEX;
   message.msgh_descriptor_count = 0;
   assert(!mach_message_has_payload(&message, sizeof(message)));
+  message.msgh_descriptor_count = 2;
+  assert(!mach_message_has_payload(&message, sizeof(message)));
   message.msgh_descriptor_count = 1;
   message.descriptor.type = MACH_MSG_PORT_DESCRIPTOR;
   assert(!mach_message_has_payload(&message, sizeof(message)));
   message.descriptor.type = MACH_MSG_OOL_DESCRIPTOR;
+  message.descriptor.size = 0;
+  assert(!mach_message_has_payload(&message, sizeof(message)));
+  message.descriptor.size = sizeof(payload);
   message.descriptor.address = NULL;
   assert(!mach_message_has_payload(&message, sizeof(message)));
 }
